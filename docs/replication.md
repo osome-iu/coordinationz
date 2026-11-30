@@ -2,7 +2,7 @@
 
 ## Figures
 
-Install `.[figures]` and run `python reproduction/figures/make_all.py` from the repository root. Pass figure identifiers to render a subset, for example `python reproduction/figures/make_all.py 4 7 S3`. The script creates PDF, SVG, and PNG previews. Ghostscript is optional and adds outlined PDFs. Install Liberation Sans and Liberation Mono to match the figure layout.
+Install `coordinationz[figures]` and run `python reproduction/figures/make_all.py` from the repository root. Pass figure identifiers to render a subset, for example `python reproduction/figures/make_all.py 4 7 S3`. The script creates PDF, SVG, and PNG previews. Ghostscript is optional and adds outlined PDFs. Install Liberation Sans and Liberation Mono to match the figure layout.
 
 | Figure | Script | Input |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ python reproduction/run_campaign.py cuba_082020_tweets -c config.local.toml \
   --include-coword --save-occurrences
 ```
 
-For CSV you can pass plain, gzip-compressed, or single-file ZIP inputs. Parquet requires `python -m pip install '.[benchmark]'`. List files for the same campaign in source order. Omit `--include-coword` if you only need the main three-indicator rankings. Install the optional co-word resources described below before using that flag. Only Cuba needs `--save-occurrences` for Figure 4.
+For CSV you can pass plain, gzip-compressed, or single-file ZIP inputs. Parquet requires `python -m pip install 'coordinationz[benchmark]'`. List files for the same campaign in source order. Omit `--include-coword` if you only need the main three-indicator rankings. Install the optional co-word resources described below before using that flag. Only Cuba needs `--save-occurrences` for Figure 4.
 
 Once the rankings are available, generate the figure inputs and redraw:
 
@@ -52,7 +52,7 @@ The evaluation command expects both configurations and the standard data and out
    python pipeline/indicators.py DATASET -c config.local.toml -s paper_nocoword
    ```
 
-   For an anonymized campaign CSV from the benchmark deposit, use `python pipeline/preprocess/preprocessIO.py DATASET --input CAMPAIGN.csv.gz -c config.local.toml`. For Parquet, install `.[benchmark]` and pass the corresponding file. This adapter uses the fields available in the deposit. In particular, the published schema does not identify quotes separately.
+   For an anonymized campaign CSV from the benchmark deposit, use `python pipeline/preprocess/preprocessIO.py DATASET --input CAMPAIGN.csv.gz -c config.local.toml`. For Parquet, install `coordinationz[benchmark]` and pass the corresponding file. This adapter uses the fields available in the deposit. In particular, the published schema does not identify quotes separately.
 
    The activity threshold is ten per account. Co-retweet counts retweets, co-URL counts posts with URLs, and co-hashtag counts posts with at least two hashtags. Co-hashtag and co-URL remove retweets before constructing edges. The bipartite filters retain items with at least ten distinct accounts, then accounts with at least ten remaining distinct items, in one pass.
 3. Aggregate the saved networks. Use the configured network and table paths if they differ from the defaults:
@@ -71,7 +71,7 @@ The evaluation command expects both configurations and the standard data and out
 
 The paper evaluates the accounts that pass the filters for at least one of co-retweet, co-hashtag, and co-URL. It uses nine benchmark datasets, ROC AUC, average precision, and precision at 100. Accounts with conflicting labels are excluded from evaluation. The rank cutoff allocates ties by fractional expectation.
 
-To rerun the evaluation with the saved outputs, point `COORDINATIONZ_DATA_ROOT` at the directory containing `Data/Preprocessed/` and `Outputs/Tables/`, and run `python reproduction/evaluate_null_aggregations.py`. The saved-output evaluation reads both three- and four-indicator summaries for the supplementary comparisons. To generate a matching four-indicator run, install `.[coword]`, run `python -m spacy download en_core_web_lg` and `python -m nltk.downloader stopwords`, then repeat the indicator command with `-s paper_all4 -i coretweet cohashtag courl coword`. Aggregate it using the four network names and the matching survivor CSV, with `--name DATASET_all4`.
+To rerun the evaluation with the saved outputs, point `COORDINATIONZ_DATA_ROOT` at the directory containing `Data/Preprocessed/` and `Outputs/Tables/`, and run `python reproduction/evaluate_null_aggregations.py`. The saved-output evaluation reads both three- and four-indicator summaries for the supplementary comparisons. To generate a matching four-indicator run, install `coordinationz[coword]`, run `python -m spacy download en_core_web_lg` and `python -m nltk.downloader stopwords`, then repeat the indicator command with `-s paper_all4 -i coretweet cohashtag courl coword`. Aggregate it using the four network names and the matching survivor CSV, with `--name DATASET_all4`.
 
 Evaluation writes to `reproduction/results/` by default. Keep the resulting `accounts/` directory local. Run `python reproduction/prepare_figure_data.py` for the historical Cuba Figure 4 data, or pass `--prefix cuba_082020_tweets_paper_nocoword` with newly generated files. The script reads the corresponding filtered co-hashtag occurrence checkpoint. Use `--save-occurrences` on the indicators command to create it. Then point `COORDINATIONZ_FIGURE_INPUTS` at `reproduction/results/` to redraw using those results. Set `COORDINATIONZ_FIGURE_DIR` to change the render destination.
 
