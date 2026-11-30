@@ -56,24 +56,28 @@ def test_indicator_and_aggregation_commands(tmp_path):
         "category": ["io", "io", "control", "control", "control"],
         "tweet_type": ["tweet", "retweet", "tweet", "retweet", "tweet"],
         "linked_tweet": ["", "post", "", "post", ""],
-        "urls": ["['https://example.org']", "[]", "['https://example.org']", "[]", "[]"],
+        "urls": ["[]"] * 5,
         "hashtags": ["['alpha', 'beta']", "[]", "['alpha', 'beta']", "[]", "[]"],
         "mentioned_users": ["[]"] * 5,
     }).to_csv(tmp_path / "data/example.csv", index=False)
     subprocess.run([sys.executable, str(ROOT / "pipeline/indicators.py"), "example", "-c", "config.toml"],
                    cwd=tmp_path, check=True)
-    for indicator in ("coretweet", "cohashtag", "courl"):
+    for indicator in ("coretweet", "cohashtag"):
         graph = xn.load(tmp_path / f"Outputs/Networks/example_paper_{indicator}.xnet")
         assert set(graph.vs["Label"]) == {"01", "02"}
         assert graph.ecount() == 1
         assert graph.es["pvalue"][0] > 0
+
+    empty = xn.load(tmp_path / "Outputs/Networks/example_paper_courl.xnet")
+    assert empty.vcount() == empty.ecount() == 0
+    assert empty.vs["Label"] == []
 
     subprocess.run([
         sys.executable, str(ROOT / "pipeline/aggregate_indicator_variants.py"),
         "--input-template", "Outputs/Networks/example_paper_{indicator}.xnet",
         "--indicators", "coretweet", "cohashtag", "courl",
         "--nodes-csv", "Outputs/Tables/example_paper_filter_survivor_nodes.csv",
-        "--name", "example_nocoword", "--no-visual-xnet",
+        "--name", "example_nocoword",
     ], cwd=tmp_path, check=True)
     summary = pd.read_csv(tmp_path / "Outputs/Tables/example_nocoword_aggregation_variant_auc_summary.csv")
     assert len(summary) == 27

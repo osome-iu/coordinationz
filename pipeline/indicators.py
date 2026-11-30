@@ -7,7 +7,6 @@ from pathlib import Path
 
 import igraph as ig
 import pandas as pd
-import xnetwork as xn
 
 from coordinationz import load_config, network, nullmodel, save_config
 from coordinationz import indicator_utilities as indicators
@@ -85,7 +84,7 @@ def main():
             checkpoint=checkpoint if args.save_occurrences else None,
         )
         graph.vs["category"] = [categories.get(account, "None") for account in graph.vs["Label"]]
-        xn.save(graph, paths["NETWORKS"] / f"{prefix}_{name}.xnet")
+        network.save_xnet(graph, paths["NETWORKS"] / f"{prefix}_{name}.xnet")
         tables = network.getNetworkTables(graph, accounts)
         for table, frame in tables.items():
             frame.to_csv(paths["TABLES"] / f"{prefix}_{name}_{table}.csv", index=False)

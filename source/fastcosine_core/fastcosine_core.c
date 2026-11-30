@@ -448,6 +448,7 @@ static int idf_pair_set_insert_if_new(
 	return 1;
 }
 
+#ifdef CV_USE_OPENMP
 static int idf_pair_set_insert_if_new_atomic(
 	IdfPairEntry *table, size_t capacity, uint32_t stamp,
 	npy_int64 left, npy_int64 right)
@@ -475,6 +476,9 @@ static int idf_pair_set_insert_if_new_atomic(
 		}
 	}
 }
+#else
+#define idf_pair_set_insert_if_new_atomic idf_pair_set_insert_if_new
+#endif
 
 static npy_int64 sample_map_get(
 	SampleMapEntry *map, size_t capacity, npy_int64 key, npy_int64 fallback,

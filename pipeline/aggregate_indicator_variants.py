@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 import xnetwork as xn
 
+from coordinationz.network import save_xnet
+
 
 PVALUE_EDGE_METHODS = ("eMIN", "ePRODUCT", "eGEOMEAN")
 PVALUE_NODE_METHODS = ("nMIN", "nPRODUCT", "nGEOMEAN")
@@ -434,7 +436,7 @@ def write_visual_xnet(
         },
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    xn.save(graph, output_path)
+    save_xnet(graph, output_path)
     print(f"Saved visualization network: {output_path} ({graph.ecount():,} edges)", flush=True)
 
 

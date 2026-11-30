@@ -208,3 +208,19 @@ def getNetworkTables(gForTable, currentNodes):
         edgesTable[key] = gForTable.es[key]
     return {"nodes":nodesTable,"edges":edgesTable}
     # save a table with the nodes and their attributes
+
+
+def save_xnet(graph, path):
+    """Save an indicator or ranking graph, including graphs with no edges."""
+    from pathlib import Path
+    import xnetwork as xn
+
+    if not graph.vcount():
+        Path(path).write_text(
+            '#vertices 0\n#edges nonweighted undirected\n#v "Label" s\n#v "category" s\n',
+            encoding="utf-8",
+        )
+        return
+    # xnetwork infers property types from the first edge.
+    omitted = graph.edge_attributes() if not graph.ecount() else []
+    xn.save(graph, path, ignoredEdgeAtts=omitted)
