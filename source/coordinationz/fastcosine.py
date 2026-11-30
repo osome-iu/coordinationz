@@ -1,17 +1,60 @@
 from . import fastcosine_core
+import json
 import numpy as np
+import os
+from pathlib import Path
+import time
 from tqdm.auto import tqdm
 
 _cosine_core = fastcosine_core.cosine
+_estimate_idf_weights_shuffled_core = fastcosine_core.estimate_idf_weights_shuffled
+_null_model_groups_core = fastcosine_core.null_model_groups
+_null_model_pvalues_core = fastcosine_core.null_model_pvalues
+_null_model_pvalues_streaming_core = fastcosine_core.null_model_pvalues_streaming
 
-def _make_pbar(desc=None):
+def _write_progress_file(progressPath, payload):
+    if progressPath is None:
+        return
+    progressPath = Path(progressPath)
+    progressPath.parent.mkdir(parents=True, exist_ok=True)
+    tmpPath = progressPath.with_name(f".{progressPath.name}.tmp")
+    with open(tmpPath, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmpPath, progressPath)
+
+
+def _make_pbar(desc=None, progressPath=None):
     pbar = None
+    started = time.time()
     def inner(current,total):
         nonlocal pbar
         if(pbar is None):
             pbar= tqdm(total=total, desc=desc)
+            pbar.refresh()
         pbar.update(current - pbar.n)
+        now = time.time()
+        elapsed = max(now - started, 0.0)
+        rate = (float(current) / elapsed) if elapsed > 0 else None
+        remaining = max(int(total) - int(current), 0)
+        eta = (remaining / rate) if rate and rate > 0 else None
+        _write_progress_file(progressPath, {
+            "phase": desc,
+            "current": int(current),
+            "total": int(total),
+            "percent": (float(current) / float(total) * 100.0) if total else 100.0,
+            "elapsed_seconds": elapsed,
+            "rate_per_second": rate,
+            "eta_seconds": eta,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        })
+        if current >= total:
+            pbar.close()
     return inner
+
+
+def _progress_path_for(desc):
+    return os.environ.get("COORDINATIONZ_PROGRESS_PATH")
 
 
 def bipartiteCosine(indexedEdges,
@@ -86,7 +129,7 @@ def bipartiteCosine(indexedEdges,
         rightCount = np.max(indexedEdges[:, 1]) + 1
 
     if(updateCallback == "progress"):
-        updateCallback = _make_pbar("Cosine Similarity")
+        updateCallback = _make_pbar("Cosine Similarity", _progress_path_for("Cosine Similarity"))
     
     encodedEdges = np.zeros(edgesCount, dtype=np.int64)
     # edge = left * rightCount + right
@@ -112,6 +155,178 @@ def bipartiteCosine(indexedEdges,
                         updateCallback=updateCallback,
                         callbackUpdateInterval=callbackUpdateInterval
                         )
+
+
+def nullModelPValues(
+        bipartiteIndexedEdges,
+        weights,
+        degreePairs,
+        groupOrder,
+        groupOffsets,
+        originalSimilarities,
+        realizations,
+        threads=1,
+        seed=0,
+        totalStubCount=None,
+        showProgress=True,
+        progressIntervalSeconds=30.0,
+        pvalueScreenThreshold=1.0,
+        progressCallback=None,
+        progressPath=None):
+    """
+    Calculate null-model p-value statistics in the C extension.
+
+    The returned arrays are aligned to originalSimilarities.
+    """
+    bipartiteIndexedEdges = np.asarray(bipartiteIndexedEdges, dtype=np.int64)
+    degreePairs = np.asarray(degreePairs, dtype=np.int64)
+    groupOrder = np.asarray(groupOrder, dtype=np.int64)
+    groupOffsets = np.asarray(groupOffsets, dtype=np.int64)
+    originalSimilarities = np.asarray(originalSimilarities, dtype=np.float64)
+    if weights is not None:
+        weights = np.asarray(weights, dtype=np.float64)
+    if totalStubCount is None:
+        totalStubCount = int(np.sum(degreePairs.max(axis=0))) if len(degreePairs) else len(bipartiteIndexedEdges)
+    if progressCallback is None and showProgress:
+        progressCallback = _make_pbar(
+            "C null model realizations",
+            progressPath if progressPath is not None else _progress_path_for("C null model realizations"),
+        )
+
+    return _null_model_pvalues_core(
+        bipartiteIndexedEdges,
+        weights,
+        degreePairs,
+        groupOrder,
+        groupOffsets,
+        originalSimilarities,
+        int(realizations),
+        int(threads),
+        int(seed),
+        int(totalStubCount),
+        bool(showProgress),
+        float(progressIntervalSeconds),
+        float(pvalueScreenThreshold),
+        progressCallback,
+    )
+
+
+def nullModelPValuesStreaming(
+        bipartiteIndexedEdges,
+        weights,
+        degreePairs,
+        groupOrder,
+        groupOffsets,
+        originalSimilarities,
+        uniqueDegrees,
+        realizations,
+        repetitionCount=2,
+        threads=1,
+        seed=0,
+        showProgress=True,
+        progressIntervalSeconds=30.0,
+        pvalueScreenThreshold=1.0,
+        progressCallback=None,
+        progressPath=None):
+    """
+    Calculate normalized null-model p-values by streaming full realizations in C.
+    """
+    bipartiteIndexedEdges = np.asarray(bipartiteIndexedEdges, dtype=np.int64)
+    degreePairs = np.asarray(degreePairs, dtype=np.int64)
+    groupOrder = np.asarray(groupOrder, dtype=np.int64)
+    groupOffsets = np.asarray(groupOffsets, dtype=np.int64)
+    originalSimilarities = np.asarray(originalSimilarities, dtype=np.float64)
+    uniqueDegrees = np.asarray(uniqueDegrees, dtype=np.int64)
+    if weights is not None:
+        weights = np.asarray(weights, dtype=np.float64)
+    if progressCallback is None and showProgress:
+        progressCallback = _make_pbar(
+            "C streaming null model realizations",
+            progressPath if progressPath is not None else _progress_path_for("C streaming null model realizations"),
+        )
+
+    return _null_model_pvalues_streaming_core(
+        bipartiteIndexedEdges,
+        weights,
+        degreePairs,
+        groupOrder,
+        groupOffsets,
+        originalSimilarities,
+        uniqueDegrees,
+        int(realizations),
+        int(repetitionCount),
+        int(threads),
+        int(seed),
+        bool(showProgress),
+        float(progressIntervalSeconds),
+        float(pvalueScreenThreshold),
+        progressCallback,
+    )
+
+
+def nullModelGroups(
+        similarityEdges,
+        leftDegrees,
+        showProgress=True,
+        progressIntervalSeconds=30.0,
+        progressCallback=None,
+        progressPath=None):
+    """
+    Build degree-pair group arrays for null-model p-value calculation.
+    """
+    similarityEdges = np.asarray(similarityEdges, dtype=np.int64)
+    leftDegrees = np.asarray(leftDegrees, dtype=np.int64)
+    if progressCallback is None and showProgress:
+        progressCallback = _make_pbar(
+            "C null model grouping",
+            progressPath if progressPath is not None else _progress_path_for("C null model grouping"),
+        )
+
+    return _null_model_groups_core(
+        similarityEdges,
+        leftDegrees,
+        bool(showProgress),
+        float(progressIntervalSeconds),
+        progressCallback,
+    )
+
+
+def estimateIDFWeightsShuffled(
+        bipartiteIndexedEdges,
+        leftCount,
+        rightCount,
+        idf,
+        realizations=100,
+        threads=1,
+        seed=0,
+        showProgress=True,
+        progressIntervalSeconds=30.0,
+        progressCallback=None,
+        progressPath=None):
+    """
+    Estimate shuffled IDF weights for each original edge in the C extension.
+    """
+    bipartiteIndexedEdges = np.asarray(bipartiteIndexedEdges, dtype=np.int64)
+    if idf is None or str(idf).lower() == "none":
+        return None
+    if progressCallback is None and showProgress:
+        progressCallback = _make_pbar(
+            "C IDF estimation",
+            progressPath if progressPath is not None else _progress_path_for("C IDF estimation"),
+        )
+
+    return _estimate_idf_weights_shuffled_core(
+        bipartiteIndexedEdges,
+        int(leftCount),
+        int(rightCount),
+        str(idf).lower(),
+        int(realizations),
+        int(threads),
+        int(seed),
+        bool(showProgress),
+        float(progressIntervalSeconds),
+        progressCallback,
+    )
 
 
 
@@ -220,4 +435,3 @@ def bipartiteSlowCosine(indexedEdges, leftCount=None, rightCount=None):
 
     cosineMatrix = normalizedMatrix.dot(normalizedMatrix.transpose())
     return cosineMatrix
-

@@ -16,7 +16,7 @@ authors = [
     {name = "Luca Luceri", email = "lluceri@isi.edu"},
     {name = "Ashwin Balasubramanian", email="ashwinb@isi.edu"}
 ]
-description = "Package to create networks for detecting coordination in social media."
+description = "Package to estimate activity-conditioned coordination in online behavior."
 readme = "README.md"
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -30,29 +30,24 @@ classifiers = [
 requires-python = ">=3.10"
 dynamic = ["version"]
 dependencies = [
-  "numpy",
-  "pandas",
+  "numpy>=1.26",
+  "pandas>=2.1",
   "scipy",
   "tqdm",
   "toml",
-  "python-igraph",
-  "xnetwork",
-  "nltk",
-  "unalix",
-  "emoji"
+  "igraph>=0.11,<1",
+  "xnetwork>=1.0.4"
 ]
 
+[project.optional-dependencies]
+figures = ["matplotlib>=3.8"]
+coword = ["nltk", "spacy>=3.7"]
+test = ["pytest"]
 
 [project.urls]
-Documentation = "https://github.com/filipinascimento/coordinationz"
-Source = "https://github.com/filipinascimento/coordinationz"
-Tracker = "https://github.com/filipinascimento/coordinationz/issues"
-
-[tool.bandit]
-exclude_dirs = ["build","dist","tests","scripts"]
-number = 4
-recursive = true
-targets = "coordinationz"
+Documentation = "https://github.com/osome-iu/coordinationz#readme"
+Source = "https://github.com/osome-iu/coordinationz"
+Tracker = "https://github.com/osome-iu/coordinationz/issues"
 
 [tool.meson-python.args]
 setup = ['--vsenv']

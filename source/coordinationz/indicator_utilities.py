@@ -1,29 +1,12 @@
-from . import config
+"""Build and filter the bipartite occurrence lists used in the paper."""
 
-from pathlib import Path
-import pandas as pd
-import igraph as ig
-
-# ast evaluates strings that are python expressions
-import ast
-import numpy as np
 from collections import Counter
-
-from nltk.corpus import stopwords
-import nltk
+from functools import lru_cache
 import re
-import spacy
-import nltk
-from nltk.corpus import stopwords
-import unalix
+
+import pandas as pd
 from tqdm.auto import tqdm
 
-try:
-    nltk.data.find('corpora/stopwords')
-except LookupError:
-    nltk.download('stopwords')
-
-STOPWORD_SET = set(stopwords.words('english'))
 URL_PATTERN = re.compile(r'https?://\S+|www\.\S+')
 MENTION_PATTERN = re.compile(r'@\w+')
 DIGIT_PATTERN = re.compile(r'\d+')
@@ -43,6 +26,17 @@ EMOJI_PATTERN = re.compile("["
                        u"\U000024C2-\U0001F251"
                        "]+", flags=re.UNICODE)
 SPACY_DISABLED_COMPONENTS = ["parser", "ner", "textcat", "textcat_multilabel", "senter"]
+
+@lru_cache(maxsize=1)
+def _word_resources():
+    import spacy
+    from nltk.corpus import stopwords
+
+    return (
+        spacy.load("en_core_web_lg", disable=SPACY_DISABLED_COMPONENTS),
+        frozenset(stopwords.words("english")),
+    )
+
 
 def filterUsersByMinActivities(df, minUserActivities=1, activityType="any"):
     if minUserActivities > 0:
@@ -68,7 +62,6 @@ def filterUsersByMinActivities(df, minUserActivities=1, activityType="any"):
             usersWithMinActivities = set(userActivityCount[userActivityCount >= minUserActivities].index)
         df = df[df["user_id"].isin(usersWithMinActivities)]
     return df
-  
 
 def obtainBipartiteEdgesRetweets(df):
     # keep only tweet_type == "retweet"
@@ -78,17 +71,6 @@ def obtainBipartiteEdgesRetweets(df):
     df = df[df["tweet_type"] == "retweet"]
     bipartiteEdges = df[["user_id","linked_tweet"]].apply(tuple, axis=1).tolist()
     return bipartiteEdges
-
-
-def obtainBipartiteEdgesRetweetsUsers(df):
-    # keep only tweet_type == "retweet"
-    # if linked_tweet or tweet_type or user_id are not in the dataframe, return an empty list
-    if "linked_tweet_user_id" not in df or "tweet_type" not in df or "user_id" not in df:
-        return []
-    df = df[df["tweet_type"] == "retweet"]
-    bipartiteEdges = df[["user_id","linked_tweet_user_id"]].apply(tuple, axis=1).tolist()
-    return bipartiteEdges
-
 
 def obtainBipartiteEdgesURLs(df,removeRetweets=True, removeQuotes=False, removeReplies=False):
     if "urls" not in df or "tweet_type" not in df or "user_id" not in df:
@@ -131,19 +113,9 @@ def obtainBipartiteEdgesHashtags(df,removeRetweets=True,removeQuotes=False,remov
     # create edges list users -> hashtags
     edges = [(user,hashtag) for user,hashtag_list in zip(users,hashtags) for hashtag in hashtag_list]
     return edges
-  
-
-try:
-    nlp = spacy.load('en_core_web_lg', disable=SPACY_DISABLED_COMPONENTS)
-except OSError:
-    from spacy.cli import download
-    download('en_core_web_lg')
-    nlp = spacy.load('en_core_web_lg', disable=SPACY_DISABLED_COMPONENTS)
-
 
 def remove_emoji(text):
     return EMOJI_PATTERN.sub(r'', text)
-
 
 def cleanTweetText(text):
     if not isinstance(text, str):
@@ -159,12 +131,11 @@ def cleanTweetText(text):
         text = text[2:]
     return text
 
-
-def _doc_to_ngrams(doc, ngram_range):
+def _doc_to_ngrams(doc, ngram_range, stop_words):
     tokens = []
     for token in doc:
         lemma = token.lemma_.lower()
-        if token.is_punct or token.is_space or lemma in STOPWORD_SET or len(lemma) <= 2:
+        if token.is_punct or token.is_space or lemma in stop_words or len(lemma) <= 2:
             continue
         tokens.append(lemma)
 
@@ -173,25 +144,14 @@ def _doc_to_ngrams(doc, ngram_range):
         ngrams.extend([" ".join(tokens[i:i+n]) for i in range(len(tokens) - n + 1)])
     return ngrams
 
-
 def tokenizeTweets(texts, ngram_range=(1, 2), batch_size=256):
     cleaned_texts = [cleanTweetText(text) for text in texts]
+    nlp, stop_words = _word_resources()
     docs = nlp.pipe(cleaned_texts, batch_size=batch_size)
     return [
-        _doc_to_ngrams(doc, ngram_range)
+        _doc_to_ngrams(doc, ngram_range, stop_words)
         for doc in tqdm(docs, total=len(cleaned_texts), desc="Tokenizing text...")
     ]
-
-
-def tokenizeTweet(text, ngram_range=(1, 2)):
-    cleaned_text = cleanTweetText(text)
-    if not cleaned_text.strip():
-        return []
-
-    doc = nlp(cleaned_text)
-    return _doc_to_ngrams(doc, ngram_range)
-
-
 
 def obtainBipartiteEdgesWords(df,removeRetweets=True,removeQuotes=False,removeReplies=False, ngramSize = 1, batch_size=256):
     if "text" not in df or "tweet_type" not in df or "user_id" not in df:
@@ -226,80 +186,6 @@ def obtainBipartiteEdgesWords(df,removeRetweets=True,removeQuotes=False,removeRe
     # create edges list users -> hashtags
     edges = [(user,token) for user,token_list in zip(users,tokens) for token in token_list]
     return edges
-  
-
-def obtainBipartiteEdgesTextSimilarity(df, data_name, n_buckets=5000, min_activity=10, column="text", model="paraphrase-multilingual-MiniLM-L12-v2", cache_path=None, seed=9999,**kargs):
-    from . import textsimilarity_helper as ts
-    embed_keys, sentence_embeddings = ts.get_embeddings(df, data_name, column=column, model=model, cache_path=cache_path)
-    embed_keys, sentence_embeddings = ts.filter_active(df, embed_keys, sentence_embeddings, min_activity=min_activity, column=column)
-
-    bipartite_edges = ts.get_bipartite(df, embed_keys, sentence_embeddings, n_buckets=n_buckets, seed=seed)
-
-    return bipartite_edges
-  
-
-# def filterNodes(bipartiteEdges, minRightDegree=1, minRightStrength=1, minLeftDegree=1, minLeftStrength=1):
-#     # goes from right to left
-#     bipartiteEdges = np.array(bipartiteEdges)
-#     mask = np.ones(len(bipartiteEdges),dtype=bool)
-#     if(minRightDegree>1):
-#         uniqueEdges = set(tuple(edge) for edge in bipartiteEdges)
-#         uniqueEdges = np.array(list(uniqueEdges))
-#         rightDegrees = Counter(uniqueEdges[:,1])
-#         mask &= np.array([rightDegrees[rightNode]>=minRightDegree for _,rightNode in bipartiteEdges])
-#     if(minRightStrength>1):
-#         rightStrengths = Counter(bipartiteEdges[:,1])
-#         mask &= np.array([rightStrengths[rightNode]>=minRightStrength for _,rightNode in bipartiteEdges])
-#     bipartiteEdges = bipartiteEdges[mask]
-    
-#     # goes from left to right
-#     mask = np.ones(len(bipartiteEdges),dtype=bool)
-#     if(minLeftDegree>1):
-#         uniqueEdges = set(tuple(edge) for edge in bipartiteEdges)
-#         uniqueEdges = np.array(list(uniqueEdges))
-#         leftDegrees = Counter(uniqueEdges[:,0])
-#         mask &= np.array([leftDegrees[leftNode]>=minLeftDegree for leftNode,_ in bipartiteEdges])
-#     if(minLeftStrength>1):
-#         leftStrengths = Counter(bipartiteEdges[:,0])
-#         mask &= np.array([leftStrengths[leftNode]>=minLeftStrength for leftNode,_ in bipartiteEdges])
-#     bipartiteEdges = bipartiteEdges[mask]
-
-#     return bipartiteEdges
-
-# def filterNodesAlternative(bipartiteEdges, minRightDegree=1, minRightStrength=1, minLeftDegree=1, minLeftStrength=1):
-#     bipartiteEdges = np.array(bipartiteEdges)
-    
-#     # Right side filtering
-#     if minRightDegree > 1 or minRightStrength > 1:
-#         unique_right, right_counts = np.unique(bipartiteEdges[:, 1], return_counts=True)
-        
-#         if minRightDegree > 1:
-#             valid_right_degree = unique_right[right_counts >= minRightDegree]
-#             mask_degree = np.isin(bipartiteEdges[:, 1], valid_right_degree)
-#             bipartiteEdges = bipartiteEdges[mask_degree]
-        
-#         if minRightStrength > 1:
-#             right_strengths = np.bincount(bipartiteEdges[:, 1])
-#             valid_right_strength = np.where(right_strengths >= minRightStrength)[0]
-#             mask_strength = np.isin(bipartiteEdges[:, 1], valid_right_strength)
-#             bipartiteEdges = bipartiteEdges[mask_strength]
-
-#     # Left side filtering
-#     if minLeftDegree > 1 or minLeftStrength > 1:
-#         unique_left, left_counts = np.unique(bipartiteEdges[:, 0], return_counts=True)
-        
-#         if minLeftDegree > 1:
-#             valid_left_degree = unique_left[left_counts >= minLeftDegree]
-#             mask_degree = np.isin(bipartiteEdges[:, 0], valid_left_degree)
-#             bipartiteEdges = bipartiteEdges[mask_degree]
-        
-#         if minLeftStrength > 1:
-#             left_strengths = np.bincount(bipartiteEdges[:, 0])
-#             valid_left_strength = np.where(left_strengths >= minLeftStrength)[0]
-#             mask_strength = np.isin(bipartiteEdges[:, 0], valid_left_strength)
-#             bipartiteEdges = bipartiteEdges[mask_strength]
-    
-#     return bipartiteEdges
 
 def filterNodes(bipartiteEdges, minRightDegree=1, minRightStrength=1, minLeftDegree=1, minLeftStrength=1):
     # Process right nodes
@@ -327,446 +213,3 @@ def filterNodes(bipartiteEdges, minRightDegree=1, minRightStrength=1, minLeftDeg
         bipartiteEdges = [edge for edge in bipartiteEdges if edge[0] in leftNodesToKeep]
 
     return bipartiteEdges
-
-
-def parseParameters(config,indicators):
-    indicatorConfig = {}
-    if("indicator" in config):
-        indicatorConfig = config["indicator"]
-
-    nullModelConfig = {}
-    if("nullmodel" in config):
-        nullModelConfig = config["nullmodel"]
-    
-    networkConfig = {}
-    if("network" in config):
-        networkConfig = config["network"]
-    
-    mergingConfig = {}
-    if "merging" in config:
-        mergingConfig = config["merging"]
-    
-    communitiesConfig = {}
-    if "community" in config:
-        communitiesConfig = config["community"]
-
-    outputConfig = {}
-    if "output" in config:
-        outputConfig = config["output"]
-    
-    userFilterParametersMap = {
-        "minUserActivities":("minUserActivities",1),
-    }
-    
-    generalUserFilterOptions = {}
-    for key, (param, default) in userFilterParametersMap.items():
-        if key in indicatorConfig:
-            generalUserFilterOptions[param] = indicatorConfig[key]
-        else:
-            generalUserFilterOptions[param] = default
-
-    specificUserFilterOptions = {}
-    for indicator in indicators:
-        specificConfig = {}
-        if indicator in indicatorConfig:
-            for key, (param, default) in userFilterParametersMap.items():
-                if key in indicatorConfig[indicator]:
-                    specificConfig[param] = indicatorConfig[indicator][key]
-        specificUserFilterOptions[indicator] = {**generalUserFilterOptions, **specificConfig}
-
-    thresholdParametersMap = {
-        "thresholds": ("thresholds",{}),
-    }
-
-    generalThresholdOptions = {}
-    for key, (param, default) in thresholdParametersMap.items():
-        if key in indicatorConfig:
-            generalThresholdOptions[param] = indicatorConfig[key]
-        else:
-            generalThresholdOptions[param] = default
-    
-    specificThresholdOptions = {}
-    for indicator in indicators:
-        specificConfig = {}
-        if indicator in indicatorConfig:
-            for key, (param, default) in thresholdParametersMap.items():
-                if key in indicatorConfig[indicator]:
-                    specificConfig[param] = indicatorConfig[indicator][key]
-        specificThresholdOptions[indicator] = {**generalThresholdOptions, **specificConfig}
-    
-
-    # name to (key, default value)
-    nodeFilterParametersMap = {
-        "minItemDegree":("minRightDegree",1),
-        "minItemStrength":("minRightStrength",1),
-        "minUserDegree":("minLeftDegree",1),
-        "minUserStrength":("minLeftStrength",1),
-    }
-
-    generalFilterOptions = {}
-    for key, (param, default) in nodeFilterParametersMap.items():
-        if key in indicatorConfig:
-            generalFilterOptions[param] = indicatorConfig[key]
-        else:
-            generalFilterOptions[param] = default
-    
-    # create a version for each indicator for when indicator is not in the config
-    specificFilterOptions = {}
-    for indicator in indicators:
-        specificConfig = {}
-        if indicator in indicatorConfig:
-            for key, (param, default) in nodeFilterParametersMap.items():
-                if key in indicatorConfig[indicator]:
-                    specificConfig[param] = indicatorConfig[indicator][key]
-        specificFilterOptions[indicator] = {**generalFilterOptions, **specificConfig}
-    
-
-    networkParametersMap = {
-        "similarityThreshold":("similarityThreshold",0.0),
-        "pvalueThreshold":("pvalueThreshold",1.0),
-    }
-
-    generalNetworkOptions = {}
-    for key, (param, default) in networkParametersMap.items():
-        if key in networkConfig:
-            generalNetworkOptions[param] = networkConfig[key]
-        else:
-            generalNetworkOptions[param] = default
-
-    specificNetworkOptions = {}
-    for indicator in indicators:
-        specificConfig = {}
-        if indicator in networkConfig:
-            for key, (param, default) in networkParametersMap.items():
-                if key in networkConfig[indicator]:
-                    specificConfig[param] = networkConfig[indicator][key]
-        specificNetworkOptions[indicator] = {**generalNetworkOptions, **specificConfig}
-
-    nullModelOptions = {
-        "scoreType": ("scoreType",["pvalue"]),
-        "realizations":("realizations",10000),
-        "idf":("idf","smoothlog"), # None, "none", "linear", "smoothlinear", "log", "smoothlog"
-        "minSimilarity":("minSimilarity",0.1),
-        "batchSize":("batchSize",10),
-        "workers":("workers",10),
-        "normalizeRealizationsPerDegreePair": ("normalizeRealizationsPerDegreePair", True),
-    }
-
-    generalNullModelOptions = {}
-    for key, (param, default) in nullModelOptions.items():
-        if key in nullModelConfig:
-            generalNullModelOptions[param] = nullModelConfig[key]
-        else:
-            generalNullModelOptions[param] = default
-        
-    specificNullModelOptions = {}
-    for indicator in indicators:
-        specificConfig = {}
-        if indicator in nullModelConfig:
-            for key, (param, default) in nullModelOptions.items():
-                if key in nullModelConfig[indicator]:
-                    specificConfig[param] = nullModelConfig[indicator][key]
-        specificNullModelOptions[indicator] = {**generalNullModelOptions, **specificConfig}
-    
-    mergingOptions = {
-        "method": ("method","pvalue"), # This is the only option for now
-        # shouldAggregate = true
-        # weightAttribute = "similarity"
-        # quantileThreshold = 0.0
-        # pvalueThreshold = 1.0
-        # similarityThreshold = 0.0
-        "shouldAggregate": ("shouldAggregate",True),
-        "weightAttribute": ("weightAttribute","similarity"),
-        "quantileThreshold": ("quantileThreshold",0.0),
-        "pvalueThreshold": ("pvalueThreshold",1.0),
-        "similarityThreshold": ("similarityThreshold",0.0),
-    }
-
-    generalMergingOptions = {}
-    for key, (param, default) in mergingOptions.items():
-        if key in mergingConfig:
-            generalMergingOptions[param] = mergingConfig[key]
-        else:
-            generalMergingOptions[param] = default
-    
-
-    thresholdParametersMap = {
-        "detectCommunity": ("detectCommunity",True),
-        "computeCommunityLabels": ("computeCommunityLabels",False),
-    }
-    
-    generalCommunitiesOptions = {}
-    for key, (param, default) in thresholdParametersMap.items():
-        if key in communitiesConfig:
-            generalCommunitiesOptions[param] = communitiesConfig[key]
-        else:
-            generalCommunitiesOptions[param] = default
-
-    # thresholdAttribute = "quantile"
-    # thresholds = [0.95,0.99]
-    outputOptions = {
-        "thresholdAttribute": ("thresholdAttribute","quantile"),
-        "thresholds": ("thresholds",[0.95,0.99]),
-        "extraThresholds": ("extraThresholds",{}),
-        "filters": ("filters",{}),
-    }
-
-    generalOutputOptions = {}
-    for key, (param, default) in outputOptions.items():
-        if key in outputConfig:
-            generalOutputOptions[param] = outputConfig[key]
-        else:
-            generalOutputOptions[param] = default
-    
-
-    returnValue = {}
-    returnValue["user"] = specificUserFilterOptions
-    returnValue["filter"] = specificFilterOptions
-    returnValue["threshold"] = specificThresholdOptions
-    returnValue["network"] = specificNetworkOptions
-    returnValue["nullmodel"] = specificNullModelOptions
-    returnValue["merging"] = generalMergingOptions
-    returnValue["community"] = generalCommunitiesOptions
-    returnValue["output"] = generalOutputOptions
-
-    return returnValue
-
-
-def timestamp():
-    import datetime
-    return datetime.datetime.now().strftime("%Y%m%d%H%M%S")
-
-
-
-
-def mergeNetworks(networksDictionary,
-                  shouldAggregate = True,
-                  method = "quantile",
-                  weightAttribute="similarity",
-                  quantileThreshold=0.0,
-                  pvalueThreshold=1.0,
-                  similarityThreshold=0.0):
-    # merge the networks via property Label
-    label2Index = {}
-    index2Label = {}
-    nodeAttributes = {}
-    edges = []
-    edgeType = []
-    edgeAttributes = {}
-    combineMethod = "mean"
-    combineMethodProbabilistic = "product"
-    if(method == "max"):
-        combineMethod = "max"
-        combineMethodProbabilistic = "max"
-    for networkType, network in networksDictionary.items():
-        # if network is empty continue
-        if len(network.vs) == 0:
-            continue
-        labels = network.vs["Label"]
-        # rename weight to similarity
-        if("weight" in network.es.attributes()):
-            network.es["similarity"] = network.es["weight"]
-            del network.es["weight"]
-        
-        if("left_degree" in network.vs.attributes()):
-            # rename to networkType_left_degree
-            network.vs[f"{networkType}_left_degree"] = network.vs["left_degree"]
-            del network.vs["left_degree"]
-        if not nodeAttributes:
-            nodeAttributes = {key:[] for key in network.vs.attributes()}
-        if not edgeAttributes:
-            edgeAttributes = {key:[] for key in network.es.attributes()}
-
-        # add all labels to label2Index and index2Label
-        for i, label in enumerate(labels):
-            if label not in label2Index:
-                label2Index[label] = len(label2Index)
-                for key in nodeAttributes:
-                    if key in network.vs.attributes():
-                        nodeAttributes[key].append(network.vs[i][key])
-        for edgeIndex,(fromIndex, toIndex) in enumerate(network.get_edgelist()):
-            fromLabel = labels[fromIndex]
-            toLabel = labels[toIndex]
-            edges.append((label2Index[fromLabel], label2Index[toLabel]))
-            edgeType.append(networkType)
-            for key in edgeAttributes:
-                edgeAttributes[key].append(network.es[edgeIndex][key])
-    
-    edgeAttributes["Type"] = edgeType
-    mergedNetwork = ig.Graph(len(label2Index), edges=edges, directed=False,
-        vertex_attrs=nodeAttributes, edge_attrs=edgeAttributes)
-    if(shouldAggregate):
-        combineEdges = {}
-        if("similarity" in mergedNetwork.es.attributes()):
-            combineEdges["similarity"] = combineMethod
-        if("pvalue" in mergedNetwork.es.attributes()):
-            # use product of (1-pvalue)
-            # pvalueTransformed = 1-np.array(mergedNetwork.es["pvalue"])
-            # mergedNetwork.es["pvalue"] = pvalueTransformed
-            combineEdges["pvalue"] = combineMethodProbabilistic
-        if("quantile" in mergedNetwork.es.attributes()):
-            quantileTransformed = 1-np.array(mergedNetwork.es["quantile"])
-            mergedNetwork.es["1-quantile"] = quantileTransformed
-            combineEdges["1-quantile"] = combineMethodProbabilistic
-        # type concatenate
-        # sort and concatenate
-        combineEdges["Type"] = lambda x: "-".join(sorted(x))
-        mergedNetwork = mergedNetwork.simplify(combine_edges=combineEdges)
-        if("1-quantile" in mergedNetwork.es.attributes()):
-            mergedNetwork.es["quantile"] = 1-np.array(mergedNetwork.es["1-quantile"])
-            del mergedNetwork.es["1-quantile"]
-        # print("--------")
-        # print(f"Using {weightAttribute} as the weight attribute")
-        # print("--------")
-        if(weightAttribute == "1-pvalue"):
-            mergedNetwork.es["weight"] = 1-np.array(mergedNetwork.es["pvalue"])
-        if(weightAttribute in mergedNetwork.es.attributes()):
-            mergedNetwork.es["weight"] = np.nan_to_num(mergedNetwork.es[weightAttribute], nan=0.0)
-    mask = np.ones(mergedNetwork.ecount(),dtype=bool)
-    if(similarityThreshold > 0.0):
-        mask &= np.array(mergedNetwork.es["similarity"]) > similarityThreshold
-    if(pvalueThreshold < 1.0):
-        mask &= np.array(mergedNetwork.es["pvalue"]) < pvalueThreshold
-    if(quantileThreshold > 0.0):
-        mask &= np.array(mergedNetwork.es["quantile"]) > quantileThreshold
-    mergedNetwork.delete_edges(np.where(mask == False)[0])
-    return mergedNetwork
-
-def mergedSuspiciousClusters(mergedNetwork, ):
-    # get components of size >1 mark the cluster membership and save as pandas Label->Cluster
-    components = mergedNetwork.components()
-    # only keep components of size > 1
-    components = [component for component in components if len(component) > 1]
-    labels = mergedNetwork.vs["Label"]
-    label2Cluster = {}
-    for clusterIndex, component in enumerate(components):
-        for labelIndex in component:
-            label2Cluster[labels[labelIndex]] = clusterIndex
-    label2Cluster = pd.Series(label2Cluster, name="Cluster")
-    label2Cluster.index.name = "User"
-    # label2Cluster.to_csv(networksPath/f"{dataName}_{networkParameters}_merged_clusters.csv")
-    return label2Cluster
-
-def mergedSuspiciousEdges(mergedNetwork):
-    edgesData = []
-    labels = mergedNetwork.vs["Label"]
-    for fromIndex, toIndex in mergedNetwork.get_edgelist():
-        fromLabel = labels[fromIndex]
-        toLabel = labels[toIndex]
-        edgesData.append((fromLabel, toLabel))
-    dfEdges = pd.DataFrame(edgesData, columns=["From","To"])
-    # dfEdges.to_csv(networksPath/f"{dataName}_{networkParameters}_merged_edges.csv",index=False)
-    return dfEdges
-
-
-
-def generateEdgesINCASOutput(mergedNetwork, allUsers,
-                             rankingAttribute = "quantile"):
-    edgesData = []
-    labels = mergedNetwork.vs["Label"]
-    rankData = mergedNetwork.es[rankingAttribute]
-    edgeList = mergedNetwork.get_edgelist()
-    # sort edgeList and quantiles by quantiles
-    edgeList,rankData = zip(*sorted(zip(edgeList,rankData), key=lambda x: x[1], reverse=True))
-
-    for edgeIndex,(fromIndex, toIndex) in enumerate(edgeList):
-        fromLabel = labels[fromIndex]
-        toLabel = labels[toIndex]
-        edgesData.append((fromLabel, toLabel))
-
-    uniqueUsers = set([user for edge in edgesData for user in edge])
-    coordinated = {
-        'confidence':1,
-        'description':"coordinated pairs based on unified indicator, sorted by quantile",
-        'name':"coordinated users pairs",
-        'pairs':edgesData,
-        'text':f'edges:{len(edgesData)},users:{len(uniqueUsers)}'
-    }
-    nonCoordinatedUsers = set(allUsers) - uniqueUsers
-    non_coordinated = {
-        'confidence':0,
-        'description':"non coordinated users based on unified indicator",
-        'name':"non coordinated users",
-        'text':f'users:{len(nonCoordinatedUsers)}',
-        'actors':list(nonCoordinatedUsers)
-    }
-
-    users = [coordinated,non_coordinated]
-    return {"segments":users}
-
-
-
-
-
-def suspiciousTables(df,mergedNetwork,
-                thresholdAttribute = "quantile",
-                thresholds = [0.95,0.99]):
-    outputs = {}
-    for threshold in thresholds:
-        edgesData = []
-        gFiltered = mergedNetwork.copy()
-        # filter edges removing thresholdAttribute
-        if(thresholdAttribute=="pvalue"):
-            gFiltered.delete_edges(gFiltered.es.select(pvalue_gt=threshold))
-        else:
-            mask = np.array(gFiltered.es[thresholdAttribute]) < threshold
-            gFiltered.delete_edges(np.where(mask)[0])
-
-        # remove singletons
-        gFiltered.delete_vertices(gFiltered.vs.select(_degree=0))
-
-        labels = gFiltered.vs["Label"]
-        if "similarity" in gFiltered.es.attributes():
-            similarities = gFiltered.es["similarity"]
-        else:
-            similarities = gFiltered.es["weight"]
-        if "Type" in gFiltered.es.attributes():
-            edgeTypes = gFiltered.es["Type"]
-        else:
-            edgeTypes = ["NA"] * len(similarities)
-        
-        communities = ["NA"]*len(labels)
-        if("CommunityLabel" in gFiltered.vs.attributes()):
-            communities = gFiltered.vs["CommunityLabel"]
-            user2Community = {label:community for label,community in zip(labels,communities)}
-
-        extraFields = ["NA"]*len(labels)
-        if("ExtraField" in gFiltered.vs.attributes()):
-            extraFields = gFiltered.vs["ExtraField"]
-            user2ExtraField = {label:extraField for label,extraField in zip(labels,extraFields)}
-        
-        nodeStrengths = gFiltered.strength(weights=similarities)
-        nodeDegrees = gFiltered.degree()
-        user2Strength = {label:strength for label,strength in zip(labels,nodeStrengths)}
-        user2Degree = {label:degree for label,degree in zip(labels,nodeDegrees)}
-
-        communitySizes = Counter(communities)
-
-        quantiles = gFiltered.es[thresholdAttribute]
-        edgeList = gFiltered.get_edgelist()
-        # sort edgeList and quantiles by quantiles
-        edgeList,quantiles,similarities,edgeTypes = zip(*sorted(zip(edgeList,quantiles,similarities,edgeTypes), key=lambda x: x[1], reverse=True))
-        
-        for edgeIndex,(fromIndex, toIndex) in enumerate(edgeList):
-            fromLabel = labels[fromIndex]
-            toLabel = labels[toIndex]
-            fromCommunity = communities[fromIndex]
-            toCommunity = communities[toIndex]
-            edgesData.append((fromLabel, toLabel, 
-                              quantiles[edgeIndex],similarities[edgeIndex],edgeTypes[edgeIndex],
-                              fromCommunity,toCommunity))
-        uniqueUsers = set([user for edge in edgesData for user in edge[:2]])
-        dfEdges = pd.DataFrame(edgesData, columns=["From","To",thresholdAttribute,"Similarity","Type","fromCommunity","toCommunity"])
-        dfFiltered = df[df["user_id"].isin(uniqueUsers)].copy()
-        
-        dfFiltered["Community"] = dfFiltered["user_id"].apply(lambda x: user2Community.get(x,"NA"))
-        dfFiltered["CommunitySize"] = dfFiltered["Community"].apply(lambda x: communitySizes.get(x,0))
-        dfFiltered["ExtraField"] = dfFiltered["user_id"].apply(lambda x: user2ExtraField.get(x,"NA"))
-        dfFiltered["Strength"] = dfFiltered["user_id"].apply(lambda x: user2Strength.get(x,0))
-        dfFiltered["Degree"] = dfFiltered["user_id"].apply(lambda x: user2Degree.get(x,0))
-        # sort entries by strength and then user_id
-        dfFiltered = dfFiltered.sort_values(by=["Strength","user_id"],ascending=[False,True])
-
-        outputs[f"{threshold}"] = {"edges":dfEdges,"filtered":dfFiltered}
-    return outputs
-

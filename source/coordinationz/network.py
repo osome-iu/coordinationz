@@ -58,7 +58,9 @@ def createNetworkFromNullModelOutput(nullModelOutput,
         progressbar.set_description("Setting edge attributes")
     
     edgeAttributes = {}
-    edgeAttributes["weight"] = np.array(nullModelOutput["similarities"])
+    similarities = np.array(nullModelOutput["similarities"])
+    edgeAttributes["weight"] = similarities
+    edgeAttributes["similarity"] = similarities
     
     if("pvalues" in nullModelOutput and usePValueWeights):
         edgeAttributes["weight"] = 1.0-np.array(nullModelOutput["pvalues"])
@@ -93,6 +95,7 @@ def createNetworkFromNullModelOutput(nullModelOutput,
 
         edges = edges[edgesMask, :]
         edgeAttributes["weight"] = edgeAttributes["weight"][edgesMask]
+        edgeAttributes["similarity"] = edgeAttributes["similarity"][edgesMask]
         if("pvalues" in nullModelOutput):
             edgeAttributes["pvalue"] = edgeAttributes["pvalue"][edgesMask]
         if("quantiles" in nullModelOutput):
