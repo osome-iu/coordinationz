@@ -230,6 +230,8 @@ def nullModelPValuesStreaming(
         progressPath=None):
     """
     Calculate normalized null-model p-values by streaming full realizations in C.
+
+    The `workers_used` field reports the OpenMP team size observed in the sampler.
     """
     bipartiteIndexedEdges = np.asarray(bipartiteIndexedEdges, dtype=np.int64)
     degreePairs = np.asarray(degreePairs, dtype=np.int64)

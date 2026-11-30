@@ -449,6 +449,36 @@ static int idf_pair_set_insert_if_new(
 }
 
 #ifdef CV_USE_OPENMP
+static inline uint32_t parallel_load_u32(const uint32_t *value) {
+#ifdef _MSC_VER
+	return (uint32_t)InterlockedCompareExchange((volatile LONG *)value, 0, 0);
+#else
+	return __atomic_load_n(value, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void parallel_store_u32(uint32_t *value, uint32_t next) {
+#ifdef _MSC_VER
+	InterlockedExchange((volatile LONG *)value, (LONG)next);
+#else
+	__atomic_store_n(value, next, __ATOMIC_RELEASE);
+#endif
+}
+
+static inline npy_int64 parallel_load_count(const npy_int64 *value) {
+#ifdef _MSC_VER
+	return (npy_int64)InterlockedCompareExchange64((volatile LONGLONG *)value, 0, 0);
+#else
+	return __atomic_load_n(value, __ATOMIC_RELAXED);
+#endif
+}
+#else
+static inline uint32_t parallel_load_u32(const uint32_t *value) { return *value; }
+static inline void parallel_store_u32(uint32_t *value, uint32_t next) { *value = next; }
+static inline npy_int64 parallel_load_count(const npy_int64 *value) { return *value; }
+#endif
+
+#ifdef CV_USE_OPENMP
 static int idf_pair_set_insert_if_new_atomic(
 	IdfPairEntry *table, size_t capacity, uint32_t stamp,
 	npy_int64 left, npy_int64 right)
@@ -457,7 +487,7 @@ static int idf_pair_set_insert_if_new_atomic(
 	size_t mask = capacity - 1;
 	size_t slot = degree_pair_hash(left, right) & mask;
 	for (;;) {
-		uint32_t observed = __atomic_load_n(&table[slot].stamp, __ATOMIC_ACQUIRE);
+		uint32_t observed = parallel_load_u32(&table[slot].stamp);
 		if (observed == stamp) {
 			if (table[slot].left == left && table[slot].right == right) {
 				return 0;
@@ -468,10 +498,11 @@ static int idf_pair_set_insert_if_new_atomic(
 		if (observed == claimStamp) {
 			continue;
 		}
-		if (__sync_bool_compare_and_swap(&table[slot].stamp, observed, claimStamp)) {
+		if (CVAtomicCompareAndSwap32Barrier((int32_t)observed, (int32_t)claimStamp,
+				(volatile int32_t *)&table[slot].stamp)) {
 			table[slot].left = left;
 			table[slot].right = right;
-			__atomic_store_n(&table[slot].stamp, stamp, __ATOMIC_RELEASE);
+			parallel_store_u32(&table[slot].stamp, stamp);
 			return 1;
 		}
 	}
@@ -1928,7 +1959,7 @@ static PyObject *null_model_pvalues_streaming(PyObject *self, PyObject *args, Py
 
 	if (showProgress) {
 		fprintf(stderr,
-			"C streaming null model setup: groups=%ld original=%ld realizations=%ld nodes=%ld stubs=%ld maxSample=%ld threads=%ld\n",
+			"C streaming null model setup: groups=%ld original=%ld realizations=%ld nodes=%ld stubs=%ld maxSample=%ld requested_threads=%ld\n",
 			(long)groupCount, (long)originalCount, (long)realizationsArg, (long)nodeCount,
 			(long)totalStubCount, (long)maxSampleCount, (long)threadsArg);
 		fflush(stderr);
@@ -1944,6 +1975,7 @@ static PyObject *null_model_pvalues_streaming(PyObject *self, PyObject *args, Py
 
 	int errorOccurred = 0;
 	npy_int64 completedRealizations = 0;
+	int workersUsed = 0;
 	time_t lastProgressTime = time(NULL);
 	Py_BEGIN_ALLOW_THREADS
 #ifdef CV_USE_OPENMP
@@ -1962,6 +1994,13 @@ static PyObject *null_model_pvalues_streaming(PyObject *self, PyObject *args, Py
 #pragma omp parallel for schedule(dynamic)
 #endif
 		for (npy_int64 nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++) {
+			if (realizationIndex == 0 && nodeIndex == 0) {
+#ifdef CV_USE_OPENMP
+				workersUsed = omp_get_num_threads();
+#else
+				workersUsed = 1;
+#endif
+			}
 			npy_int64 start = nodeOffsets[nodeIndex];
 			npy_int64 degree = nodeDegrees[nodeIndex];
 			double norm = 0.0;
@@ -2100,13 +2139,14 @@ static PyObject *null_model_pvalues_streaming(PyObject *self, PyObject *args, Py
 	}
 
 	PyObject *streamingResult = Py_BuildValue(
-		"{s:N,s:N,s:N,s:N,s:n,s:n}",
+		"{s:N,s:N,s:N,s:N,s:n,s:n,s:i}",
 		"pvalues", pvaluesArray,
 		"null_sum", nullSumArray,
 		"null_sq_sum", nullSqSumArray,
 		"null_count", nullCountArray,
 		"realizations", completedRealizations,
-		"groups", groupCount);
+		"groups", groupCount,
+		"workers_used", workersUsed);
 
 	free(edgeRights);
 	free(sampledIndices);
@@ -2329,7 +2369,7 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 		fflush(stderr);
 	}
 
-	int errorOccurred = 0;
+	uint32_t errorOccurred = 0;
 	npy_int64 completedGroups = 0;
 	npy_int64 completedRealizations = 0;
 	npy_int64 totalRealizationWork = groupCount * (npy_int64)realizationsArg;
@@ -2356,7 +2396,7 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 #pragma omp parallel for schedule(dynamic)
 #endif
 	for (npy_int64 scheduleIndex = 0; scheduleIndex < groupCount; scheduleIndex++) {
-		if (errorOccurred) {
+		if (parallel_load_u32(&errorOccurred)) {
 			continue;
 		}
 		npy_int64 groupIndex = groupSchedule[scheduleIndex].groupIndex;
@@ -2390,10 +2430,7 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 		touchedSlots = (npy_int64 *)malloc((size_t)sampleCount * sizeof(npy_int64));
 		if (nullSimilarities == NULL || sampledIndices == NULL || sampleMap == NULL ||
 				cosineMap == NULL || (sampleCount > 0 && touchedSlots == NULL)) {
-#ifdef CV_USE_OPENMP
-#pragma omp atomic write
-#endif
-			errorOccurred = 1;
+			parallel_store_u32(&errorOccurred, 1);
 			free(nullSimilarities);
 			free(sampledIndices);
 			free(sampleMap);
@@ -2413,20 +2450,14 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 			double similarity = 0.0;
 			if (sample_indices(sampledIndices, sampleCount, edgeCount, withReplacement,
 					&rngState, sampleMap, sampleMapCapacity, (uint32_t)(realizationIndex + 1)) != 0) {
-#ifdef CV_USE_OPENMP
-#pragma omp atomic write
-#endif
-				errorOccurred = 1;
+				parallel_store_u32(&errorOccurred, 1);
 				break;
 			}
 			similarity = sampled_pair_cosine_hashed(
 				degreeA, degreeB, sampledIndices, edgeRights, weights,
 				cosineMap, touchedSlots, cosineMapCapacity, (uint32_t)(realizationIndex + 1));
 			if (similarity < 0.0) {
-#ifdef CV_USE_OPENMP
-#pragma omp atomic write
-#endif
-				errorOccurred = 1;
+				parallel_store_u32(&errorOccurred, 1);
 				break;
 			}
 			nullSimilarities[realizationIndex] = similarity;
@@ -2458,10 +2489,10 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 							if (progressCallback != NULL) {
 								PyGILState_STATE gilState = PyGILState_Ensure();
 								PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
-									(Py_ssize_t)completedRealizations, (Py_ssize_t)totalRealizationWork);
+									(Py_ssize_t)parallel_load_count(&completedRealizations), (Py_ssize_t)totalRealizationWork);
 								if (callbackResult == NULL) {
 									PyErr_Print();
-									errorOccurred = 1;
+									parallel_store_u32(&errorOccurred, 1);
 								} else {
 									Py_DECREF(callbackResult);
 								}
@@ -2470,7 +2501,7 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 						}
 					}
 				}
-				if (errorOccurred) {
+				if (parallel_load_u32(&errorOccurred)) {
 					break;
 				}
 			}
@@ -2489,7 +2520,7 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 			completedRealizations += (npy_int64)realizationsArg - actualRealizations;
 		}
 
-		if (!errorOccurred) {
+		if (!parallel_load_u32(&errorOccurred)) {
 			if (stoppedByScreen) {
 				double screenedPvalue = ((double)aboveGroupMax + 1.0) / ((double)realizationsArg + 1.0);
 				for (npy_int64 pos = groupStart; pos < groupEnd; pos++) {
@@ -2532,29 +2563,30 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 #pragma omp critical(null_model_progress)
 #endif
 			{
-				if (difftime(now, lastProgressTime) >= progressIntervalSeconds || completedGroups == groupCount) {
+				npy_int64 done = parallel_load_count(&completedGroups);
+				if (difftime(now, lastProgressTime) >= progressIntervalSeconds || done == groupCount) {
 					lastProgressTime = now;
 					shouldPrint = 1;
 				}
 				if (shouldPrint) {
 					if (progressCallback != NULL) {
-						npy_int64 progressValue = completedGroups == groupCount ?
-							totalRealizationWork : completedRealizations;
+						npy_int64 progressValue = done == groupCount ?
+							totalRealizationWork : parallel_load_count(&completedRealizations);
 						PyGILState_STATE gilState = PyGILState_Ensure();
 						PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
 							(Py_ssize_t)progressValue, (Py_ssize_t)totalRealizationWork);
 						if (callbackResult == NULL) {
 							PyErr_Print();
-							errorOccurred = 1;
+							parallel_store_u32(&errorOccurred, 1);
 						} else {
 							Py_DECREF(callbackResult);
 						}
 						PyGILState_Release(gilState);
 					} else {
 						double elapsed = difftime(now, startTime);
-						double rate = elapsed > 0.0 ? (double)completedGroups / elapsed : 0.0;
+						double rate = elapsed > 0.0 ? (double)done / elapsed : 0.0;
 						fprintf(stderr, "C null model: %ld/%ld groups complete (%.2f groups/sec)\n",
-							(long)completedGroups, (long)groupCount, rate);
+							(long)done, (long)groupCount, rate);
 						fflush(stderr);
 					}
 				}
@@ -2566,7 +2598,7 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 	free(edgeRights);
 	free(groupSchedule);
 
-	if (errorOccurred) {
+	if (parallel_load_u32(&errorOccurred)) {
 		Py_XDECREF(pvaluesArray);
 		Py_XDECREF(nullSumArray);
 		Py_XDECREF(nullSqSumArray);

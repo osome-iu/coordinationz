@@ -25,6 +25,8 @@ def test_conditional_tail_and_threads():
     }
     one = fastcosine.nullModelPValuesStreaming(**arguments, threads=1)
     four = fastcosine.nullModelPValuesStreaming(**arguments, threads=4)
+    assert one["workers_used"] == 1
+    assert four["workers_used"] == 4
     np.testing.assert_array_equal(one["null_count"], [1000, 1000])
     np.testing.assert_array_equal(one["pvalues"], four["pvalues"])
     assert one["pvalues"][0] == 1.0
@@ -32,7 +34,7 @@ def test_conditional_tail_and_threads():
 
 
 def test_public_api():
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.3.1"
     occurrences = [("a", "x"), ("a", "y"), ("b", "x"), ("b", "y"), ("c", "z")]
     output = bipartiteNullModelSimilarity(
         occurrences, backend="c_streaming", idf="smoothlog", workers=1,
