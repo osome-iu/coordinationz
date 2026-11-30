@@ -33,10 +33,17 @@ SOFTWARE.
 #include <Python.h>
 #include "cxnetwork/CVCommons.h"
 #include "cxnetwork/CVNetwork.h"
+#include <stdint.h>
+#include <time.h>
+#include <string.h>
+#include <math.h>
 
 // #define NO_IMPORT_ARRAY
 #define PY_ARRAY_UNIQUE_SYMBOL fastcosine_core_ARRAY_API
 #include <numpy/arrayobject.h>
+#ifdef CV_USE_OPENMP
+#include <omp.h>
+#endif
 
 // Function to free the allocated memory when the capsule is garbage collected
 void capsule_cleanup(PyObject *capsule) {
@@ -137,6 +144,1135 @@ CV_INLINE double compute_dot_product(
 		}
 	}
 	return dotProduct;
+}
+
+typedef struct {
+	npy_int64 right;
+	double weight;
+} WeightedRight;
+
+typedef struct {
+	npy_int64 key;
+	npy_int64 value;
+	uint32_t stamp;
+} SampleMapEntry;
+
+typedef struct {
+	npy_int64 right;
+	double weightA;
+	double weightB;
+	uint32_t stamp;
+} CosineMapEntry;
+
+typedef struct {
+	npy_int64 groupIndex;
+	npy_int64 sampleCount;
+} GroupScheduleEntry;
+
+typedef struct {
+	npy_int64 originalIndex;
+	double similarity;
+} SimilaritySortEntry;
+
+typedef struct {
+	npy_int64 degreeA;
+	npy_int64 degreeB;
+	npy_int64 groupId;
+	unsigned char used;
+} DegreePairEntry;
+
+typedef struct {
+	npy_int64 left;
+	npy_int64 right;
+	uint32_t stamp;
+} IdfPairEntry;
+
+static uint64_t splitmix64_next(uint64_t *state)
+{
+	uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+	z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+	z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+	return z ^ (z >> 31);
+}
+
+static int compare_weighted_right(const void *a, const void *b)
+{
+	const WeightedRight *wa = (const WeightedRight *)a;
+	const WeightedRight *wb = (const WeightedRight *)b;
+	if (wa->right < wb->right) {
+		return -1;
+	}
+	if (wa->right > wb->right) {
+		return 1;
+	}
+	return 0;
+}
+
+static int compare_double(const void *a, const void *b)
+{
+	double da = *(const double *)a;
+	double db = *(const double *)b;
+	return (da > db) - (da < db);
+}
+
+static int compare_group_schedule(const void *a, const void *b)
+{
+	const GroupScheduleEntry *left = (const GroupScheduleEntry *)a;
+	const GroupScheduleEntry *right = (const GroupScheduleEntry *)b;
+	if (left->sampleCount < right->sampleCount) {
+		return -1;
+	}
+	if (left->sampleCount > right->sampleCount) {
+		return 1;
+	}
+	if (left->groupIndex < right->groupIndex) {
+		return -1;
+	}
+	if (left->groupIndex > right->groupIndex) {
+		return 1;
+	}
+	return 0;
+}
+
+static int compare_similarity_sort_entry(const void *a, const void *b)
+{
+	const SimilaritySortEntry *left = (const SimilaritySortEntry *)a;
+	const SimilaritySortEntry *right = (const SimilaritySortEntry *)b;
+	if (left->similarity < right->similarity) {
+		return -1;
+	}
+	if (left->similarity > right->similarity) {
+		return 1;
+	}
+	if (left->originalIndex < right->originalIndex) {
+		return -1;
+	}
+	if (left->originalIndex > right->originalIndex) {
+		return 1;
+	}
+	return 0;
+}
+
+static npy_int64 binary_search_int64(const npy_int64 *values, npy_int64 count, npy_int64 target)
+{
+	npy_int64 lo = 0;
+	npy_int64 hi = count;
+	while (lo < hi) {
+		npy_int64 mid = lo + (hi - lo) / 2;
+		if (values[mid] < target) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	if (lo < count && values[lo] == target) {
+		return lo;
+	}
+	return -1;
+}
+
+static npy_int64 lower_bound_double(const double *values, npy_int64 count, double target)
+{
+	npy_int64 lo = 0;
+	npy_int64 hi = count;
+	while (lo < hi) {
+		npy_int64 mid = lo + (hi - lo) / 2;
+		if (values[mid] < target) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo;
+}
+
+static npy_int64 upper_bound_double(const double *values, npy_int64 count, double target)
+{
+	npy_int64 lo = 0;
+	npy_int64 hi = count;
+	while (lo < hi) {
+		npy_int64 mid = lo + (hi - lo) / 2;
+		if (values[mid] <= target) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo;
+}
+
+static size_t next_power_of_two(size_t value)
+{
+	size_t result = 1;
+	while (result < value) {
+		result <<= 1;
+	}
+	return result;
+}
+
+static size_t degree_pair_hash(npy_int64 degreeA, npy_int64 degreeB)
+{
+	uint64_t x = (uint64_t)degreeA + UINT64_C(0x9e3779b97f4a7c15);
+	uint64_t y = (uint64_t)degreeB + UINT64_C(0xbf58476d1ce4e5b9);
+	x ^= y + UINT64_C(0x9e3779b97f4a7c15) + (x << 6) + (x >> 2);
+	x ^= x >> 30;
+	x *= UINT64_C(0xbf58476d1ce4e5b9);
+	x ^= x >> 27;
+	x *= UINT64_C(0x94d049bb133111eb);
+	x ^= x >> 31;
+	return (size_t)x;
+}
+
+static int degree_pair_table_rehash(
+	DegreePairEntry **tablePtr, size_t *capacityPtr, size_t newCapacity)
+{
+	DegreePairEntry *oldTable = *tablePtr;
+	size_t oldCapacity = *capacityPtr;
+	DegreePairEntry *newTable = (DegreePairEntry *)calloc(newCapacity, sizeof(DegreePairEntry));
+	if (newTable == NULL) {
+		return -1;
+	}
+	size_t mask = newCapacity - 1;
+	for (size_t i = 0; i < oldCapacity; i++) {
+		if (!oldTable[i].used) {
+			continue;
+		}
+		size_t slot = degree_pair_hash(oldTable[i].degreeA, oldTable[i].degreeB) & mask;
+		while (newTable[slot].used) {
+			slot = (slot + 1) & mask;
+		}
+		newTable[slot] = oldTable[i];
+	}
+	free(oldTable);
+	*tablePtr = newTable;
+	*capacityPtr = newCapacity;
+	return 0;
+}
+
+static int ensure_degree_group_capacity(
+	npy_int64 **degreePairsPtr, npy_int64 **groupCountsPtr,
+	npy_int64 required, npy_int64 *capacityPtr)
+{
+	if (required <= *capacityPtr) {
+		return 0;
+	}
+	npy_int64 newCapacity = *capacityPtr > 0 ? *capacityPtr : 1024;
+	while (newCapacity < required) {
+		newCapacity *= 2;
+	}
+	npy_int64 *newDegreePairs = (npy_int64 *)realloc(
+		*degreePairsPtr, (size_t)newCapacity * 2 * sizeof(npy_int64));
+	if (newDegreePairs == NULL) {
+		return -1;
+	}
+	*degreePairsPtr = newDegreePairs;
+	npy_int64 *newGroupCounts = (npy_int64 *)realloc(
+		*groupCountsPtr, (size_t)newCapacity * sizeof(npy_int64));
+	if (newGroupCounts == NULL) {
+		return -1;
+	}
+	*groupCountsPtr = newGroupCounts;
+	*capacityPtr = newCapacity;
+	return 0;
+}
+
+static npy_int64 degree_pair_table_find(
+	DegreePairEntry *table, size_t capacity, npy_int64 degreeA, npy_int64 degreeB)
+{
+	size_t mask = capacity - 1;
+	size_t slot = degree_pair_hash(degreeA, degreeB) & mask;
+	while (table[slot].used) {
+		if (table[slot].degreeA == degreeA && table[slot].degreeB == degreeB) {
+			return table[slot].groupId;
+		}
+		slot = (slot + 1) & mask;
+	}
+	return -1;
+}
+
+static npy_int64 degree_pair_table_get_or_insert(
+	DegreePairEntry **tablePtr, size_t *capacityPtr, size_t *usedPtr,
+	npy_int64 degreeA, npy_int64 degreeB,
+	npy_int64 **degreePairsPtr, npy_int64 **groupCountsPtr,
+	npy_int64 *groupCapacityPtr, npy_int64 *groupCountPtr)
+{
+	if (((*usedPtr + 1) * 3) >= ((*capacityPtr) * 2)) {
+		if (degree_pair_table_rehash(tablePtr, capacityPtr, (*capacityPtr) * 2) != 0) {
+			return -1;
+		}
+	}
+
+	DegreePairEntry *table = *tablePtr;
+	size_t mask = *capacityPtr - 1;
+	size_t slot = degree_pair_hash(degreeA, degreeB) & mask;
+	while (table[slot].used) {
+		if (table[slot].degreeA == degreeA && table[slot].degreeB == degreeB) {
+			return table[slot].groupId;
+		}
+		slot = (slot + 1) & mask;
+	}
+
+	if (ensure_degree_group_capacity(
+			degreePairsPtr, groupCountsPtr, *groupCountPtr + 1, groupCapacityPtr) != 0) {
+		return -1;
+	}
+	npy_int64 groupId = *groupCountPtr;
+	(*degreePairsPtr)[2 * groupId] = degreeA;
+	(*degreePairsPtr)[2 * groupId + 1] = degreeB;
+	(*groupCountsPtr)[groupId] = 0;
+	(*groupCountPtr)++;
+
+	table[slot].used = 1;
+	table[slot].degreeA = degreeA;
+	table[slot].degreeB = degreeB;
+	table[slot].groupId = groupId;
+	(*usedPtr)++;
+	return groupId;
+}
+
+static int idf_pair_set_insert_if_new(
+	IdfPairEntry *table, size_t capacity, uint32_t stamp,
+	npy_int64 left, npy_int64 right)
+{
+	size_t mask = capacity - 1;
+	size_t slot = degree_pair_hash(left, right) & mask;
+	while (table[slot].stamp == stamp) {
+		if (table[slot].left == left && table[slot].right == right) {
+			return 0;
+		}
+		slot = (slot + 1) & mask;
+	}
+	table[slot].stamp = stamp;
+	table[slot].left = left;
+	table[slot].right = right;
+	return 1;
+}
+
+#ifdef CV_USE_OPENMP
+static int idf_pair_set_insert_if_new_atomic(
+	IdfPairEntry *table, size_t capacity, uint32_t stamp,
+	npy_int64 left, npy_int64 right)
+{
+	const uint32_t claimStamp = stamp | UINT32_C(0x80000000);
+	size_t mask = capacity - 1;
+	size_t slot = degree_pair_hash(left, right) & mask;
+	for (;;) {
+		uint32_t observed = __atomic_load_n(&table[slot].stamp, __ATOMIC_ACQUIRE);
+		if (observed == stamp) {
+			if (table[slot].left == left && table[slot].right == right) {
+				return 0;
+			}
+			slot = (slot + 1) & mask;
+			continue;
+		}
+		if (observed == claimStamp) {
+			continue;
+		}
+		if (__sync_bool_compare_and_swap(&table[slot].stamp, observed, claimStamp)) {
+			table[slot].left = left;
+			table[slot].right = right;
+			__atomic_store_n(&table[slot].stamp, stamp, __ATOMIC_RELEASE);
+			return 1;
+		}
+	}
+}
+#else
+#define idf_pair_set_insert_if_new_atomic idf_pair_set_insert_if_new
+#endif
+
+static npy_int64 sample_map_get(
+	SampleMapEntry *map, size_t capacity, npy_int64 key, npy_int64 fallback,
+	uint32_t stamp)
+{
+	size_t mask = capacity - 1;
+	size_t slot = ((uint64_t)key * UINT64_C(11400714819323198485)) & mask;
+	while (map[slot].stamp == stamp) {
+		if (map[slot].key == key) {
+			return map[slot].value;
+		}
+		slot = (slot + 1) & mask;
+	}
+	return fallback;
+}
+
+static int sample_map_set(
+	SampleMapEntry *map, size_t capacity, npy_int64 key, npy_int64 value,
+	uint32_t stamp)
+{
+	size_t mask = capacity - 1;
+	size_t slot = ((uint64_t)key * UINT64_C(11400714819323198485)) & mask;
+	while (map[slot].stamp == stamp) {
+		if (map[slot].key == key) {
+			map[slot].value = value;
+			return 0;
+		}
+		slot = (slot + 1) & mask;
+	}
+	map[slot].stamp = stamp;
+	map[slot].key = key;
+	map[slot].value = value;
+	return 0;
+}
+
+static uint64_t bounded_random_u64(uint64_t *state, uint64_t bound)
+{
+	if (bound == 0) {
+		return 0;
+	}
+	return splitmix64_next(state) % bound;
+}
+
+static int sample_indices(
+	npy_int64 *out, npy_int64 sampleCount, npy_int64 populationCount,
+	int withReplacement, uint64_t *rngState, SampleMapEntry *sampleMap,
+	size_t sampleMapCapacity, uint32_t stamp)
+{
+	if (withReplacement) {
+		for (npy_int64 i = 0; i < sampleCount; i++) {
+			out[i] = (npy_int64)bounded_random_u64(rngState, (uint64_t)populationCount);
+		}
+		return 0;
+	}
+
+	if (sampleCount > populationCount) {
+		return -1;
+	}
+
+	for (npy_int64 i = 0; i < sampleCount; i++) {
+		npy_int64 j = i + (npy_int64)bounded_random_u64(rngState, (uint64_t)(populationCount - i));
+		npy_int64 selected = sample_map_get(sampleMap, sampleMapCapacity, j, j, stamp);
+		npy_int64 replacement = sample_map_get(sampleMap, sampleMapCapacity, i, i, stamp);
+		out[i] = selected;
+		if (sample_map_set(sampleMap, sampleMapCapacity, j, replacement, stamp) != 0) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static npy_int64 aggregate_weighted_rights(WeightedRight *items, npy_int64 count)
+{
+	if (count <= 0) {
+		return 0;
+	}
+	qsort(items, (size_t)count, sizeof(WeightedRight), compare_weighted_right);
+	npy_int64 outCount = 0;
+	for (npy_int64 i = 0; i < count; i++) {
+		if (outCount > 0 && items[outCount - 1].right == items[i].right) {
+			items[outCount - 1].weight += items[i].weight;
+		} else {
+			items[outCount++] = items[i];
+		}
+	}
+	return outCount;
+}
+
+static double weighted_range_cosine(
+	WeightedRight *items, npy_int64 startA, npy_int64 countA,
+	npy_int64 startB, npy_int64 countB, double normA, double normB)
+{
+	if (normA <= 0.0 || normB <= 0.0) {
+		return 0.0;
+	}
+	double dot = 0.0;
+	npy_int64 ia = 0;
+	npy_int64 ib = 0;
+	while (ia < countA && ib < countB) {
+		WeightedRight *left = &items[startA + ia];
+		WeightedRight *right = &items[startB + ib];
+		if (left->right == right->right) {
+			dot += left->weight * right->weight;
+			ia++;
+			ib++;
+		} else if (left->right < right->right) {
+			ia++;
+		} else {
+			ib++;
+		}
+	}
+	return dot / (sqrt(normA) * sqrt(normB));
+}
+
+static int cosine_map_add(
+	CosineMapEntry *map, size_t capacity, npy_int64 right, double weightA,
+	double weightB, uint32_t stamp, npy_int64 *touchedSlots,
+	npy_int64 *touchedCount)
+{
+	size_t mask = capacity - 1;
+	size_t slot = ((uint64_t)right * UINT64_C(11400714819323198485)) & mask;
+	for (size_t probe = 0; probe < capacity; probe++) {
+		if (map[slot].stamp == stamp) {
+			if (map[slot].right == right) {
+				map[slot].weightA += weightA;
+				map[slot].weightB += weightB;
+				return 0;
+			}
+		} else {
+			map[slot].stamp = stamp;
+			map[slot].right = right;
+			map[slot].weightA = weightA;
+			map[slot].weightB = weightB;
+			touchedSlots[*touchedCount] = (npy_int64)slot;
+			(*touchedCount)++;
+			return 0;
+		}
+		slot = (slot + 1) & mask;
+	}
+	return -1;
+}
+
+static double sampled_pair_cosine_hashed(
+	npy_int64 degreeA, npy_int64 degreeB,
+	npy_int64 *sampledIndices, npy_int64 *edgeRights, double *weights,
+	CosineMapEntry *cosineMap, npy_int64 *touchedSlots,
+	size_t cosineMapCapacity, uint32_t stamp)
+{
+	npy_int64 touchedCount = 0;
+	double normA = 0.0;
+	double normB = 0.0;
+	double dot = 0.0;
+
+	for (npy_int64 i = 0; i < degreeA; i++) {
+		npy_int64 edgeIndex = sampledIndices[i];
+		double weight = weights ? weights[edgeIndex] : 1.0;
+		if (cosine_map_add(cosineMap, cosineMapCapacity, edgeRights[edgeIndex],
+				weight, 0.0, stamp, touchedSlots, &touchedCount) != 0) {
+			return -1.0;
+		}
+	}
+	for (npy_int64 i = 0; i < degreeB; i++) {
+		npy_int64 edgeIndex = sampledIndices[degreeA + i];
+		double weight = weights ? weights[edgeIndex] : 1.0;
+		if (cosine_map_add(cosineMap, cosineMapCapacity, edgeRights[edgeIndex],
+				0.0, weight, stamp, touchedSlots, &touchedCount) != 0) {
+			return -1.0;
+		}
+	}
+
+	for (npy_int64 i = 0; i < touchedCount; i++) {
+		CosineMapEntry *entry = &cosineMap[touchedSlots[i]];
+		normA += entry->weightA * entry->weightA;
+		normB += entry->weightB * entry->weightB;
+		dot += entry->weightA * entry->weightB;
+	}
+	if (normA > 0.0 && normB > 0.0) {
+		return dot / (sqrt(normA) * sqrt(normB));
+	}
+	return 0.0;
+}
+
+static double sampled_range_pair_cosine_hashed(
+	npy_int64 degreeA, npy_int64 degreeB,
+	npy_int64 offsetA, npy_int64 offsetB,
+	npy_int64 *sampledIndices, npy_int64 *edgeRights, double *weights,
+	CosineMapEntry *cosineMap, npy_int64 *touchedSlots,
+	size_t cosineMapCapacity, uint32_t stamp)
+{
+	npy_int64 touchedCount = 0;
+	double normA = 0.0;
+	double normB = 0.0;
+	double dot = 0.0;
+
+	for (npy_int64 i = 0; i < degreeA; i++) {
+		npy_int64 edgeIndex = sampledIndices[offsetA + i];
+		double weight = weights ? weights[edgeIndex] : 1.0;
+		if (cosine_map_add(cosineMap, cosineMapCapacity, edgeRights[edgeIndex],
+				weight, 0.0, stamp, touchedSlots, &touchedCount) != 0) {
+			return -1.0;
+		}
+	}
+	for (npy_int64 i = 0; i < degreeB; i++) {
+		npy_int64 edgeIndex = sampledIndices[offsetB + i];
+		double weight = weights ? weights[edgeIndex] : 1.0;
+		if (cosine_map_add(cosineMap, cosineMapCapacity, edgeRights[edgeIndex],
+				0.0, weight, stamp, touchedSlots, &touchedCount) != 0) {
+			return -1.0;
+		}
+	}
+
+	for (npy_int64 i = 0; i < touchedCount; i++) {
+		CosineMapEntry *entry = &cosineMap[touchedSlots[i]];
+		normA += entry->weightA * entry->weightA;
+		normB += entry->weightB * entry->weightB;
+		dot += entry->weightA * entry->weightB;
+	}
+	if (normA > 0.0 && normB > 0.0) {
+		return dot / (sqrt(normA) * sqrt(normB));
+	}
+	return 0.0;
+}
+
+static double sampled_pair_cosine_with_buffers(
+	npy_int64 degreeA, npy_int64 degreeB,
+	npy_int64 *sampledIndices, npy_int64 *edgeRights, double *weights,
+	WeightedRight *leftA, WeightedRight *leftB)
+{
+	double similarity = 0.0;
+
+	for (npy_int64 i = 0; i < degreeA; i++) {
+		npy_int64 edgeIndex = sampledIndices[i];
+		leftA[i].right = edgeRights[edgeIndex];
+		leftA[i].weight = weights ? weights[edgeIndex] : 1.0;
+	}
+	for (npy_int64 i = 0; i < degreeB; i++) {
+		npy_int64 edgeIndex = sampledIndices[degreeA + i];
+		leftB[i].right = edgeRights[edgeIndex];
+		leftB[i].weight = weights ? weights[edgeIndex] : 1.0;
+	}
+
+	npy_int64 uniqueA = aggregate_weighted_rights(leftA, degreeA);
+	npy_int64 uniqueB = aggregate_weighted_rights(leftB, degreeB);
+	double normA = 0.0;
+	double normB = 0.0;
+	double dot = 0.0;
+	for (npy_int64 i = 0; i < uniqueA; i++) {
+		normA += leftA[i].weight * leftA[i].weight;
+	}
+	for (npy_int64 i = 0; i < uniqueB; i++) {
+		normB += leftB[i].weight * leftB[i].weight;
+	}
+	npy_int64 ia = 0;
+	npy_int64 ib = 0;
+	while (ia < uniqueA && ib < uniqueB) {
+		if (leftA[ia].right == leftB[ib].right) {
+			dot += leftA[ia].weight * leftB[ib].weight;
+			ia++;
+			ib++;
+		} else if (leftA[ia].right < leftB[ib].right) {
+			ia++;
+		} else {
+			ib++;
+		}
+	}
+	if (normA > 0.0 && normB > 0.0) {
+		similarity = dot / (sqrt(normA) * sqrt(normB));
+	}
+	return similarity;
+}
+
+static double sampled_pair_cosine(
+	npy_int64 degreeA, npy_int64 degreeB,
+	npy_int64 *sampledIndices, npy_int64 *edgeRights, double *weights)
+{
+	WeightedRight *leftA = NULL;
+	WeightedRight *leftB = NULL;
+	double similarity = 0.0;
+
+	if (degreeA > 0) {
+		leftA = (WeightedRight *)malloc((size_t)degreeA * sizeof(WeightedRight));
+	}
+	if (degreeB > 0) {
+		leftB = (WeightedRight *)malloc((size_t)degreeB * sizeof(WeightedRight));
+	}
+	if ((degreeA > 0 && leftA == NULL) || (degreeB > 0 && leftB == NULL)) {
+		free(leftA);
+		free(leftB);
+		return -1.0;
+	}
+
+	similarity = sampled_pair_cosine_with_buffers(
+		degreeA, degreeB, sampledIndices, edgeRights, weights, leftA, leftB);
+
+	free(leftA);
+	free(leftB);
+	return similarity;
+}
+
+static PyObject *estimate_idf_weights_shuffled(PyObject *self, PyObject *args, PyObject *kwds) {
+	static char *kwlist[] = {
+		"bipartite_edges", "left_count", "right_count", "idf",
+		"realizations", "threads", "seed", "show_progress",
+		"progress_interval_seconds", "progress_callback", NULL};
+
+	PyObject *edgesObject = NULL;
+	const char *idf = NULL;
+	Py_ssize_t leftCountArg = 0;
+	Py_ssize_t rightCountArg = 0;
+	Py_ssize_t realizationsArg = 0;
+	Py_ssize_t threadsArg = 1;
+	unsigned long long seedArg = 0;
+	int showProgress = 0;
+	double progressIntervalSeconds = 30.0;
+	PyObject *progressCallback = NULL;
+	PyArrayObject *edgesArray = NULL;
+
+	if (!PyArg_ParseTupleAndKeywords(
+			args, kwds, "OnnsnnK|idO", kwlist,
+			&edgesObject, &leftCountArg, &rightCountArg, &idf,
+			&realizationsArg, &threadsArg, &seedArg,
+			&showProgress, &progressIntervalSeconds, &progressCallback)) {
+		return NULL;
+	}
+	if (progressCallback == Py_None) {
+		progressCallback = NULL;
+	}
+	if (progressCallback != NULL && !PyCallable_Check(progressCallback)) {
+		PyErr_SetString(PyExc_TypeError, "progress_callback must be callable or None.");
+		return NULL;
+	}
+	if (leftCountArg <= 0 || rightCountArg <= 0) {
+		PyErr_SetString(PyExc_ValueError, "left_count and right_count must be positive.");
+		return NULL;
+	}
+	if (realizationsArg < 0) {
+		PyErr_SetString(PyExc_ValueError, "realizations must be non-negative.");
+		return NULL;
+	}
+	if (threadsArg <= 0) {
+		threadsArg = 1;
+	}
+	if (idf == NULL ||
+			(strcmp(idf, "linear") != 0 &&
+			strcmp(idf, "smoothlinear") != 0 &&
+			strcmp(idf, "log") != 0 &&
+			strcmp(idf, "smoothlog") != 0 &&
+			strcmp(idf, "none") != 0 &&
+			strcmp(idf, "None") != 0)) {
+		PyErr_SetString(PyExc_ValueError, "Invalid idf type.");
+		return NULL;
+	}
+
+	edgesArray = (PyArrayObject *)PyArray_FROM_OTF(edgesObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	if (edgesArray == NULL) {
+		return NULL;
+	}
+	if (PyArray_NDIM(edgesArray) != 2 || PyArray_DIM(edgesArray, 1) != 2) {
+		PyErr_SetString(PyExc_ValueError, "bipartite_edges must have shape (n, 2).");
+		goto idf_fail;
+	}
+
+	npy_int64 edgeCount = (npy_int64)PyArray_DIM(edgesArray, 0);
+	npy_int64 leftCount = (npy_int64)leftCountArg;
+	npy_int64 rightCount = (npy_int64)rightCountArg;
+	npy_int64 *edges = (npy_int64 *)PyArray_DATA(edgesArray);
+	npy_intp outDims[1] = {edgeCount};
+	PyArrayObject *avgWeightsArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_FLOAT64, 0);
+	if (avgWeightsArray == NULL) {
+		goto idf_fail;
+	}
+	double *avgWeights = (double *)PyArray_DATA(avgWeightsArray);
+
+	if (realizationsArg == 0 || idf == NULL || strcmp(idf, "none") == 0 || strcmp(idf, "None") == 0) {
+		Py_XDECREF(edgesArray);
+		return (PyObject *)avgWeightsArray;
+	}
+
+	npy_int64 *shuffledRights = (npy_int64 *)malloc((size_t)edgeCount * sizeof(npy_int64));
+	npy_int64 *rightCounts = (npy_int64 *)malloc((size_t)rightCount * sizeof(npy_int64));
+	double *rightWeights = (double *)malloc((size_t)rightCount * sizeof(double));
+	size_t idfTableCapacity = next_power_of_two((size_t)edgeCount * 2 + 16);
+	IdfPairEntry *pairTable = (IdfPairEntry *)calloc(idfTableCapacity, sizeof(IdfPairEntry));
+	if (shuffledRights == NULL || rightCounts == NULL || rightWeights == NULL || pairTable == NULL) {
+		free(shuffledRights);
+		free(rightCounts);
+		free(rightWeights);
+		free(pairTable);
+		Py_XDECREF(avgWeightsArray);
+		PyErr_NoMemory();
+		goto idf_fail;
+	}
+
+	for (npy_int64 i = 0; i < edgeCount; i++) {
+		npy_int64 left = edges[2 * i];
+		npy_int64 right = edges[2 * i + 1];
+		if (left < 0 || left >= leftCount || right < 0 || right >= rightCount) {
+			free(shuffledRights);
+			free(rightCounts);
+			free(rightWeights);
+			free(pairTable);
+			Py_XDECREF(avgWeightsArray);
+			PyErr_SetString(PyExc_ValueError, "bipartite_edges contain an out-of-range node index.");
+			goto idf_fail;
+		}
+	}
+
+	if (progressCallback != NULL) {
+		PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn", (Py_ssize_t)0, realizationsArg);
+		if (callbackResult == NULL) {
+			free(shuffledRights);
+			free(rightCounts);
+			free(rightWeights);
+			free(pairTable);
+			Py_XDECREF(avgWeightsArray);
+			goto idf_fail;
+		}
+		Py_DECREF(callbackResult);
+	}
+
+	int errorCode = 0;
+	npy_int64 completed = 0;
+	time_t lastProgressTime = time(NULL);
+	uint64_t rngState = (uint64_t)seedArg ^ UINT64_C(0xd1b54a32d192ed03);
+
+	Py_BEGIN_ALLOW_THREADS
+#ifdef CV_USE_OPENMP
+	omp_set_num_threads((int)threadsArg);
+#endif
+	for (npy_int64 realizationIndex = 0; realizationIndex < (npy_int64)realizationsArg; realizationIndex++) {
+		uint32_t stamp = (uint32_t)(realizationIndex + 1);
+		memset(rightCounts, 0, (size_t)rightCount * sizeof(npy_int64));
+		for (npy_int64 i = 0; i < edgeCount; i++) {
+			shuffledRights[i] = edges[2 * i + 1];
+		}
+		for (npy_int64 i = edgeCount - 1; i > 0; i--) {
+			npy_int64 j = (npy_int64)bounded_random_u64(&rngState, (uint64_t)(i + 1));
+			npy_int64 tmp = shuffledRights[i];
+			shuffledRights[i] = shuffledRights[j];
+			shuffledRights[j] = tmp;
+		}
+
+#ifdef CV_USE_OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+		for (npy_int64 i = 0; i < edgeCount; i++) {
+			int inserted = idf_pair_set_insert_if_new_atomic(
+				pairTable, idfTableCapacity, stamp, edges[2 * i], shuffledRights[i]);
+			if (inserted) {
+#ifdef CV_USE_OPENMP
+#pragma omp atomic
+#endif
+				rightCounts[shuffledRights[i]]++;
+			}
+		}
+		if (errorCode) {
+			break;
+		}
+
+#ifdef CV_USE_OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+		for (npy_int64 right = 0; right < rightCount; right++) {
+			double count = (double)rightCounts[right];
+			if (strcmp(idf, "linear") == 0) {
+				rightWeights[right] = (double)leftCount / count;
+			} else if (strcmp(idf, "smoothlinear") == 0) {
+				rightWeights[right] = ((double)leftCount + 1.0) / (count + 1.0);
+			} else if (strcmp(idf, "log") == 0) {
+				rightWeights[right] = log((double)leftCount / count);
+			} else {
+				rightWeights[right] = log(((double)leftCount / count) + 1.0);
+			}
+		}
+
+#ifdef CV_USE_OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+		for (npy_int64 i = 0; i < edgeCount; i++) {
+			avgWeights[i] += rightWeights[edges[2 * i + 1]];
+		}
+
+		completed = realizationIndex + 1;
+			if (showProgress) {
+				time_t now = time(NULL);
+				if (difftime(now, lastProgressTime) >= progressIntervalSeconds || completed == (npy_int64)realizationsArg) {
+					lastProgressTime = now;
+					if (progressCallback != NULL) {
+					PyGILState_STATE gilState = PyGILState_Ensure();
+					PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+						(Py_ssize_t)completed, realizationsArg);
+					if (callbackResult == NULL) {
+						PyErr_Print();
+						errorCode = 2;
+					} else {
+						Py_DECREF(callbackResult);
+					}
+						PyGILState_Release(gilState);
+					}
+				}
+			}
+		if (errorCode) {
+			break;
+		}
+	}
+
+	if (!errorCode) {
+#ifdef CV_USE_OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+		for (npy_int64 i = 0; i < edgeCount; i++) {
+			avgWeights[i] /= (double)realizationsArg;
+		}
+	}
+	Py_END_ALLOW_THREADS
+
+	free(shuffledRights);
+	free(rightCounts);
+	free(rightWeights);
+	free(pairTable);
+
+	if (errorCode) {
+		Py_XDECREF(avgWeightsArray);
+		PyErr_SetString(PyExc_RuntimeError, "C IDF shuffle estimation failed.");
+		goto idf_fail;
+	}
+
+	Py_XDECREF(edgesArray);
+	return (PyObject *)avgWeightsArray;
+
+idf_fail:
+	Py_XDECREF(edgesArray);
+	return NULL;
+}
+
+static PyObject *null_model_groups(PyObject *self, PyObject *args, PyObject *kwds) {
+	static char *kwlist[] = {
+		"similarity_edges", "left_degrees", "show_progress",
+		"progress_interval_seconds", "progress_callback", NULL};
+
+	PyObject *similarityEdgesObject = NULL;
+	PyObject *leftDegreesObject = NULL;
+	int showProgress = 0;
+	double progressIntervalSeconds = 30.0;
+	PyObject *progressCallback = NULL;
+	PyArrayObject *similarityEdgesArray = NULL;
+	PyArrayObject *leftDegreesArray = NULL;
+
+	if (!PyArg_ParseTupleAndKeywords(
+			args, kwds, "OO|idO", kwlist,
+			&similarityEdgesObject, &leftDegreesObject,
+			&showProgress, &progressIntervalSeconds, &progressCallback)) {
+		return NULL;
+	}
+	if (progressCallback == Py_None) {
+		progressCallback = NULL;
+	}
+	if (progressCallback != NULL && !PyCallable_Check(progressCallback)) {
+		PyErr_SetString(PyExc_TypeError, "progress_callback must be callable or None.");
+		return NULL;
+	}
+
+	similarityEdgesArray = (PyArrayObject *)PyArray_FROM_OTF(
+		similarityEdgesObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	leftDegreesArray = (PyArrayObject *)PyArray_FROM_OTF(
+		leftDegreesObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	if (similarityEdgesArray == NULL || leftDegreesArray == NULL) {
+		goto groups_fail;
+	}
+	if (PyArray_NDIM(similarityEdgesArray) != 2 || PyArray_DIM(similarityEdgesArray, 1) != 2) {
+		PyErr_SetString(PyExc_ValueError, "similarity_edges must have shape (n, 2).");
+		goto groups_fail;
+	}
+	if (PyArray_NDIM(leftDegreesArray) != 1) {
+		PyErr_SetString(PyExc_ValueError, "left_degrees must be one-dimensional.");
+		goto groups_fail;
+	}
+
+	npy_int64 originalCount = (npy_int64)PyArray_DIM(similarityEdgesArray, 0);
+	npy_int64 leftCount = (npy_int64)PyArray_DIM(leftDegreesArray, 0);
+	npy_int64 *similarityEdges = (npy_int64 *)PyArray_DATA(similarityEdgesArray);
+	npy_int64 *leftDegrees = (npy_int64 *)PyArray_DATA(leftDegreesArray);
+
+	npy_int64 *degreePairs = NULL;
+	npy_int64 *groupCounts = NULL;
+	npy_int64 *groupOffsets = NULL;
+	npy_int64 *groupOrder = NULL;
+	npy_int64 *cursor = NULL;
+	npy_int64 groupCapacity = 1024;
+	npy_int64 groupCount = 0;
+	DegreePairEntry *table = NULL;
+	size_t tableCapacity = 2048;
+	size_t tableUsed = 0;
+	int errorCode = 0;
+	npy_int64 completed = 0;
+	time_t lastProgressTime = time(NULL);
+
+	degreePairs = (npy_int64 *)malloc((size_t)groupCapacity * 2 * sizeof(npy_int64));
+	groupCounts = (npy_int64 *)malloc((size_t)groupCapacity * sizeof(npy_int64));
+	table = (DegreePairEntry *)calloc(tableCapacity, sizeof(DegreePairEntry));
+	if (degreePairs == NULL || groupCounts == NULL || table == NULL) {
+		free(degreePairs);
+		free(groupCounts);
+		free(table);
+		PyErr_NoMemory();
+		goto groups_fail;
+	}
+
+	if (progressCallback != NULL) {
+		PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+			(Py_ssize_t)0, (Py_ssize_t)originalCount * 2);
+		if (callbackResult == NULL) {
+			free(degreePairs);
+			free(groupCounts);
+			free(table);
+			goto groups_fail;
+		}
+		Py_DECREF(callbackResult);
+	}
+
+	Py_BEGIN_ALLOW_THREADS
+	for (npy_int64 i = 0; i < originalCount; i++) {
+		npy_int64 leftA = similarityEdges[2 * i];
+		npy_int64 leftB = similarityEdges[2 * i + 1];
+		if (leftA < 0 || leftA >= leftCount || leftB < 0 || leftB >= leftCount) {
+			errorCode = 2;
+			break;
+		}
+		npy_int64 degreeA = leftDegrees[leftA];
+		npy_int64 degreeB = leftDegrees[leftB];
+		if (degreeA > degreeB) {
+			npy_int64 tmp = degreeA;
+			degreeA = degreeB;
+			degreeB = tmp;
+		}
+		npy_int64 groupId = degree_pair_table_get_or_insert(
+			&table, &tableCapacity, &tableUsed, degreeA, degreeB,
+			&degreePairs, &groupCounts, &groupCapacity, &groupCount);
+		if (groupId < 0) {
+			errorCode = 1;
+			break;
+		}
+		groupCounts[groupId]++;
+		completed = i + 1;
+		if (showProgress) {
+			time_t now = time(NULL);
+			if (difftime(now, lastProgressTime) >= progressIntervalSeconds) {
+				lastProgressTime = now;
+				if (progressCallback != NULL) {
+					PyGILState_STATE gilState = PyGILState_Ensure();
+					PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+						(Py_ssize_t)completed, (Py_ssize_t)originalCount * 2);
+					if (callbackResult == NULL) {
+						PyErr_Print();
+						errorCode = 3;
+					} else {
+						Py_DECREF(callbackResult);
+					}
+					PyGILState_Release(gilState);
+				}
+			}
+		}
+		if (errorCode) {
+			break;
+		}
+	}
+
+	if (!errorCode) {
+		groupOffsets = (npy_int64 *)malloc((size_t)(groupCount + 1) * sizeof(npy_int64));
+		cursor = (npy_int64 *)malloc((size_t)groupCount * sizeof(npy_int64));
+		groupOrder = (npy_int64 *)malloc((size_t)originalCount * sizeof(npy_int64));
+		if (groupOffsets == NULL || cursor == NULL || groupOrder == NULL) {
+			errorCode = 1;
+		}
+	}
+
+	if (!errorCode) {
+		groupOffsets[0] = 0;
+		for (npy_int64 groupIndex = 0; groupIndex < groupCount; groupIndex++) {
+			groupOffsets[groupIndex + 1] = groupOffsets[groupIndex] + groupCounts[groupIndex];
+			cursor[groupIndex] = groupOffsets[groupIndex];
+		}
+
+		for (npy_int64 i = 0; i < originalCount; i++) {
+			npy_int64 degreeA = leftDegrees[similarityEdges[2 * i]];
+			npy_int64 degreeB = leftDegrees[similarityEdges[2 * i + 1]];
+			if (degreeA > degreeB) {
+				npy_int64 tmp = degreeA;
+				degreeA = degreeB;
+				degreeB = tmp;
+			}
+			npy_int64 groupId = degree_pair_table_find(table, tableCapacity, degreeA, degreeB);
+			if (groupId < 0) {
+				errorCode = 4;
+				break;
+			}
+			groupOrder[cursor[groupId]++] = i;
+			completed = originalCount + i + 1;
+			if (showProgress) {
+				time_t now = time(NULL);
+				if (difftime(now, lastProgressTime) >= progressIntervalSeconds) {
+					lastProgressTime = now;
+					if (progressCallback != NULL) {
+						PyGILState_STATE gilState = PyGILState_Ensure();
+						PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+							(Py_ssize_t)completed, (Py_ssize_t)originalCount * 2);
+						if (callbackResult == NULL) {
+							PyErr_Print();
+							errorCode = 3;
+						} else {
+							Py_DECREF(callbackResult);
+						}
+						PyGILState_Release(gilState);
+					}
+				}
+			}
+			if (errorCode) {
+				break;
+			}
+		}
+	}
+	Py_END_ALLOW_THREADS
+
+	free(cursor);
+	free(groupCounts);
+	free(table);
+
+	if (errorCode) {
+		free(degreePairs);
+		free(groupOffsets);
+		free(groupOrder);
+		if (errorCode == 2) {
+			PyErr_SetString(PyExc_ValueError, "similarity_edges contain a left node outside left_degrees.");
+		} else if (errorCode == 3) {
+			PyErr_SetString(PyExc_RuntimeError, "progress callback failed while building null-model groups.");
+		} else {
+			PyErr_SetString(PyExc_RuntimeError, "failed to build null-model degree groups.");
+		}
+		goto groups_fail;
+	}
+
+	if (progressCallback != NULL) {
+		PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+			(Py_ssize_t)originalCount * 2, (Py_ssize_t)originalCount * 2);
+		if (callbackResult == NULL) {
+			free(degreePairs);
+			free(groupOffsets);
+			free(groupOrder);
+			goto groups_fail;
+		}
+		Py_DECREF(callbackResult);
+	}
+
+	npy_intp degreePairDims[2] = {groupCount, 2};
+	npy_intp groupOrderDims[1] = {originalCount};
+	npy_intp groupOffsetsDims[1] = {groupCount + 1};
+	PyObject *degreePairsArray = PyArray_SimpleNewFromData(2, degreePairDims, NPY_INT64, degreePairs);
+	PyObject *groupOrderArray = PyArray_SimpleNewFromData(1, groupOrderDims, NPY_INT64, groupOrder);
+	PyObject *groupOffsetsArray = PyArray_SimpleNewFromData(1, groupOffsetsDims, NPY_INT64, groupOffsets);
+	PyObject *degreePairsCapsule = PyCapsule_New(degreePairs, NULL, capsule_cleanup);
+	PyObject *groupOrderCapsule = PyCapsule_New(groupOrder, NULL, capsule_cleanup);
+	PyObject *groupOffsetsCapsule = PyCapsule_New(groupOffsets, NULL, capsule_cleanup);
+	if (degreePairsArray == NULL || groupOrderArray == NULL || groupOffsetsArray == NULL ||
+			degreePairsCapsule == NULL || groupOrderCapsule == NULL || groupOffsetsCapsule == NULL) {
+		Py_XDECREF(degreePairsArray);
+		Py_XDECREF(groupOrderArray);
+		Py_XDECREF(groupOffsetsArray);
+		Py_XDECREF(degreePairsCapsule);
+		Py_XDECREF(groupOrderCapsule);
+		Py_XDECREF(groupOffsetsCapsule);
+		free(degreePairs);
+		free(groupOrder);
+		free(groupOffsets);
+		goto groups_fail;
+	}
+	PyArray_SetBaseObject((PyArrayObject *)degreePairsArray, degreePairsCapsule);
+	PyArray_SetBaseObject((PyArrayObject *)groupOrderArray, groupOrderCapsule);
+	PyArray_SetBaseObject((PyArrayObject *)groupOffsetsArray, groupOffsetsCapsule);
+
+	PyObject *result = Py_BuildValue(
+		"{s:N,s:N,s:N,s:n}",
+		"degree_pairs", degreePairsArray,
+		"group_order", groupOrderArray,
+		"group_offsets", groupOffsetsArray,
+		"groups", groupCount);
+
+	Py_XDECREF(similarityEdgesArray);
+	Py_XDECREF(leftDegreesArray);
+	return result;
+
+groups_fail:
+	Py_XDECREF(similarityEdgesArray);
+	Py_XDECREF(leftDegreesArray);
+	return NULL;
 }
 
 static PyObject *cosine(PyObject *self, PyObject *args, PyObject *kwds) {
@@ -588,8 +1724,890 @@ static PyObject *cosine(PyObject *self, PyObject *args, PyObject *kwds) {
 	// Py_RETURN_NONE;
 }
 
+static PyObject *null_model_pvalues_streaming(PyObject *self, PyObject *args, PyObject *kwds) {
+	static char *kwlist[] = {
+		"bipartite_edges", "weights", "degree_pairs",
+		"group_order", "group_offsets", "original_similarities",
+		"unique_degrees", "realizations", "repetition_count", "threads",
+		"seed", "show_progress", "progress_interval_seconds",
+		"pvalue_screen_threshold", "progress_callback", NULL};
+
+	PyObject *edgesObject = NULL;
+	PyObject *weightsObject = NULL;
+	PyObject *degreePairsObject = NULL;
+	PyObject *groupOrderObject = NULL;
+	PyObject *groupOffsetsObject = NULL;
+	PyObject *originalSimilaritiesObject = NULL;
+	PyObject *uniqueDegreesObject = NULL;
+	PyArrayObject *edgesArray = NULL;
+	PyArrayObject *weightsArray = NULL;
+	PyArrayObject *degreePairsArray = NULL;
+	PyArrayObject *groupOrderArray = NULL;
+	PyArrayObject *groupOffsetsArray = NULL;
+	PyArrayObject *originalSimilaritiesArray = NULL;
+	PyArrayObject *uniqueDegreesArray = NULL;
+	Py_ssize_t realizationsArg = 0;
+	Py_ssize_t repetitionCountArg = 2;
+	Py_ssize_t threadsArg = 1;
+	unsigned long long seedArg = 0;
+	int showProgress = 0;
+	double progressIntervalSeconds = 30.0;
+	double pvalueScreenThreshold = 1.0;
+	PyObject *progressCallback = NULL;
+
+	if (!PyArg_ParseTupleAndKeywords(
+			args, kwds, "OOOOOOOnnnKiddO", kwlist,
+			&edgesObject, &weightsObject, &degreePairsObject,
+			&groupOrderObject, &groupOffsetsObject, &originalSimilaritiesObject,
+			&uniqueDegreesObject, &realizationsArg, &repetitionCountArg,
+			&threadsArg, &seedArg, &showProgress, &progressIntervalSeconds,
+			&pvalueScreenThreshold, &progressCallback)) {
+		return NULL;
+	}
+	if (progressCallback == Py_None) {
+		progressCallback = NULL;
+	}
+	if (progressCallback != NULL && !PyCallable_Check(progressCallback)) {
+		PyErr_SetString(PyExc_TypeError, "progress_callback must be callable or None.");
+		return NULL;
+	}
+	if (realizationsArg < 0 || repetitionCountArg < 2) {
+		PyErr_SetString(PyExc_ValueError, "realizations must be non-negative and repetition_count must be at least 2.");
+		return NULL;
+	}
+	if (threadsArg <= 0) {
+		threadsArg = 1;
+	}
+
+	edgesArray = (PyArrayObject *)PyArray_FROM_OTF(edgesObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	degreePairsArray = (PyArrayObject *)PyArray_FROM_OTF(degreePairsObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	groupOrderArray = (PyArrayObject *)PyArray_FROM_OTF(groupOrderObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	groupOffsetsArray = (PyArrayObject *)PyArray_FROM_OTF(groupOffsetsObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	originalSimilaritiesArray = (PyArrayObject *)PyArray_FROM_OTF(originalSimilaritiesObject, NPY_FLOAT64, NPY_ARRAY_C_CONTIGUOUS);
+	uniqueDegreesArray = (PyArrayObject *)PyArray_FROM_OTF(uniqueDegreesObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	if (edgesArray == NULL || degreePairsArray == NULL || groupOrderArray == NULL ||
+			groupOffsetsArray == NULL || originalSimilaritiesArray == NULL || uniqueDegreesArray == NULL) {
+		goto streaming_fail;
+	}
+	if (weightsObject != NULL && weightsObject != Py_None) {
+		weightsArray = (PyArrayObject *)PyArray_FROM_OTF(weightsObject, NPY_FLOAT64, NPY_ARRAY_C_CONTIGUOUS);
+		if (weightsArray == NULL) {
+			goto streaming_fail;
+		}
+	}
+	if (PyArray_NDIM(edgesArray) != 2 || PyArray_DIM(edgesArray, 1) != 2 ||
+			PyArray_NDIM(degreePairsArray) != 2 || PyArray_DIM(degreePairsArray, 1) != 2 ||
+			PyArray_NDIM(groupOrderArray) != 1 || PyArray_NDIM(groupOffsetsArray) != 1 ||
+			PyArray_NDIM(originalSimilaritiesArray) != 1 || PyArray_NDIM(uniqueDegreesArray) != 1) {
+		PyErr_SetString(PyExc_ValueError, "invalid array dimensions for streaming null model.");
+		goto streaming_fail;
+	}
+
+	npy_int64 edgeCount = (npy_int64)PyArray_DIM(edgesArray, 0);
+	npy_int64 groupCount = (npy_int64)PyArray_DIM(degreePairsArray, 0);
+	npy_int64 originalCount = (npy_int64)PyArray_DIM(originalSimilaritiesArray, 0);
+	npy_int64 uniqueDegreeCount = (npy_int64)PyArray_DIM(uniqueDegreesArray, 0);
+	if ((npy_int64)PyArray_DIM(groupOrderArray, 0) != originalCount ||
+			(npy_int64)PyArray_DIM(groupOffsetsArray, 0) != groupCount + 1) {
+		PyErr_SetString(PyExc_ValueError, "group arrays are inconsistent.");
+		goto streaming_fail;
+	}
+	if (weightsArray != NULL && (npy_int64)PyArray_DIM(weightsArray, 0) != edgeCount) {
+		PyErr_SetString(PyExc_ValueError, "weights length must match bipartite_edges length.");
+		goto streaming_fail;
+	}
+
+	npy_intp outDims[1] = {originalCount};
+	PyArrayObject *pvaluesArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_FLOAT64, 0);
+	PyArrayObject *nullSumArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_FLOAT64, 0);
+	PyArrayObject *nullSqSumArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_FLOAT64, 0);
+	PyArrayObject *nullCountArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_INT64, 0);
+	if (pvaluesArray == NULL || nullSumArray == NULL || nullSqSumArray == NULL || nullCountArray == NULL) {
+		Py_XDECREF(pvaluesArray);
+		Py_XDECREF(nullSumArray);
+		Py_XDECREF(nullSqSumArray);
+		Py_XDECREF(nullCountArray);
+		goto streaming_fail;
+	}
+
+	npy_int64 *edges = (npy_int64 *)PyArray_DATA(edgesArray);
+	double *weights = weightsArray != NULL ? (double *)PyArray_DATA(weightsArray) : NULL;
+	npy_int64 *degreePairs = (npy_int64 *)PyArray_DATA(degreePairsArray);
+	npy_int64 *groupOrder = (npy_int64 *)PyArray_DATA(groupOrderArray);
+	npy_int64 *groupOffsets = (npy_int64 *)PyArray_DATA(groupOffsetsArray);
+	double *originalSimilarities = (double *)PyArray_DATA(originalSimilaritiesArray);
+	npy_int64 *uniqueDegrees = (npy_int64 *)PyArray_DATA(uniqueDegreesArray);
+	double *pvalues = (double *)PyArray_DATA(pvaluesArray);
+	double *nullSums = (double *)PyArray_DATA(nullSumArray);
+	double *nullSqSums = (double *)PyArray_DATA(nullSqSumArray);
+	npy_int64 *nullCounts = (npy_int64 *)PyArray_DATA(nullCountArray);
+
+	npy_int64 nodeCount = uniqueDegreeCount * (npy_int64)repetitionCountArg;
+	npy_int64 totalStubCount = 0;
+	npy_int64 maxSampleCount = 0;
+	for (npy_int64 i = 0; i < uniqueDegreeCount; i++) {
+		totalStubCount += uniqueDegrees[i] * (npy_int64)repetitionCountArg;
+	}
+	for (npy_int64 i = 0; i < groupCount; i++) {
+		npy_int64 sampleCount = degreePairs[2 * i] + degreePairs[2 * i + 1];
+		if (sampleCount > maxSampleCount) {
+			maxSampleCount = sampleCount;
+		}
+	}
+
+	npy_int64 *edgeRights = (npy_int64 *)malloc((size_t)edgeCount * sizeof(npy_int64));
+	npy_int64 *sampledIndices = (npy_int64 *)malloc((size_t)totalStubCount * sizeof(npy_int64));
+	WeightedRight *nodeItems = (WeightedRight *)malloc((size_t)totalStubCount * sizeof(WeightedRight));
+	npy_int64 *nodeOffsets = (npy_int64 *)malloc((size_t)nodeCount * sizeof(npy_int64));
+	npy_int64 *nodeDegrees = (npy_int64 *)malloc((size_t)nodeCount * sizeof(npy_int64));
+	npy_int64 *nodeUniqueCounts = (npy_int64 *)malloc((size_t)nodeCount * sizeof(npy_int64));
+	double *nodeNorms = (double *)malloc((size_t)nodeCount * sizeof(double));
+	npy_int64 *groupDegreeIndexA = (npy_int64 *)malloc((size_t)groupCount * sizeof(npy_int64));
+	npy_int64 *groupDegreeIndexB = (npy_int64 *)malloc((size_t)groupCount * sizeof(npy_int64));
+	npy_int64 *sortedOrder = (npy_int64 *)malloc((size_t)originalCount * sizeof(npy_int64));
+	double *sortedSimilarities = (double *)malloc((size_t)originalCount * sizeof(double));
+	SimilaritySortEntry *sortEntries = (SimilaritySortEntry *)malloc((size_t)originalCount * sizeof(SimilaritySortEntry));
+	npy_int64 *aboveDiff = (npy_int64 *)calloc((size_t)originalCount + 1, sizeof(npy_int64));
+	double *groupNullSums = (double *)calloc((size_t)groupCount, sizeof(double));
+	double *groupNullSqSums = (double *)calloc((size_t)groupCount, sizeof(double));
+	npy_int64 *groupNullCounts = (npy_int64 *)calloc((size_t)groupCount, sizeof(npy_int64));
+	npy_int64 *aboveGroupMax = (npy_int64 *)calloc((size_t)groupCount, sizeof(npy_int64));
+	double *groupMaxThresholds = (double *)malloc((size_t)groupCount * sizeof(double));
+	double *groupScreenedPvalues = (double *)calloc((size_t)groupCount, sizeof(double));
+	unsigned char *groupActive = (unsigned char *)malloc((size_t)groupCount * sizeof(unsigned char));
+	int withReplacement = edgeCount < totalStubCount;
+	size_t sampleMapCapacity = withReplacement ? 1 : next_power_of_two((size_t)(totalStubCount * 4 + 16));
+	SampleMapEntry *sampleMap = (SampleMapEntry *)calloc(sampleMapCapacity, sizeof(SampleMapEntry));
+	if (edgeRights == NULL || sampledIndices == NULL || nodeItems == NULL ||
+			nodeOffsets == NULL || nodeDegrees == NULL || nodeUniqueCounts == NULL || nodeNorms == NULL ||
+			groupDegreeIndexA == NULL || groupDegreeIndexB == NULL || sortedOrder == NULL ||
+			sortedSimilarities == NULL || sortEntries == NULL || aboveDiff == NULL ||
+			groupNullSums == NULL || groupNullSqSums == NULL || groupNullCounts == NULL ||
+			aboveGroupMax == NULL || groupMaxThresholds == NULL || groupScreenedPvalues == NULL ||
+			groupActive == NULL || sampleMap == NULL) {
+		PyErr_NoMemory();
+		goto streaming_compute_fail;
+	}
+
+	for (npy_int64 i = 0; i < edgeCount; i++) {
+		edgeRights[i] = edges[2 * i + 1];
+	}
+	npy_int64 cursor = 0;
+	for (npy_int64 degreeIndex = 0; degreeIndex < uniqueDegreeCount; degreeIndex++) {
+		for (npy_int64 rep = 0; rep < (npy_int64)repetitionCountArg; rep++) {
+			npy_int64 nodeIndex = degreeIndex * (npy_int64)repetitionCountArg + rep;
+			nodeOffsets[nodeIndex] = cursor;
+			nodeDegrees[nodeIndex] = uniqueDegrees[degreeIndex];
+			cursor += uniqueDegrees[degreeIndex];
+		}
+	}
+	for (npy_int64 groupIndex = 0; groupIndex < groupCount; groupIndex++) {
+		groupActive[groupIndex] = 1;
+		groupDegreeIndexA[groupIndex] = binary_search_int64(uniqueDegrees, uniqueDegreeCount, degreePairs[2 * groupIndex]);
+		groupDegreeIndexB[groupIndex] = binary_search_int64(uniqueDegrees, uniqueDegreeCount, degreePairs[2 * groupIndex + 1]);
+		if (groupDegreeIndexA[groupIndex] < 0 || groupDegreeIndexB[groupIndex] < 0) {
+			PyErr_SetString(PyExc_ValueError, "degree pair references a degree not present in unique_degrees.");
+			goto streaming_compute_fail;
+		}
+		npy_int64 start = groupOffsets[groupIndex];
+		npy_int64 end = groupOffsets[groupIndex + 1];
+		for (npy_int64 pos = start; pos < end; pos++) {
+			npy_int64 originalIndex = groupOrder[pos];
+			sortEntries[pos].originalIndex = originalIndex;
+			sortEntries[pos].similarity = originalSimilarities[originalIndex];
+		}
+		qsort(&sortEntries[start], (size_t)(end - start), sizeof(SimilaritySortEntry), compare_similarity_sort_entry);
+		for (npy_int64 pos = start; pos < end; pos++) {
+			sortedOrder[pos] = sortEntries[pos].originalIndex;
+			sortedSimilarities[pos] = sortEntries[pos].similarity;
+		}
+		groupMaxThresholds[groupIndex] = end > start ? sortedSimilarities[end - 1] - 1e-12 : INFINITY;
+	}
+	free(sortEntries);
+	sortEntries = NULL;
+
+	if (showProgress) {
+		fprintf(stderr,
+			"C streaming null model setup: groups=%ld original=%ld realizations=%ld nodes=%ld stubs=%ld maxSample=%ld threads=%ld\n",
+			(long)groupCount, (long)originalCount, (long)realizationsArg, (long)nodeCount,
+			(long)totalStubCount, (long)maxSampleCount, (long)threadsArg);
+		fflush(stderr);
+	}
+	if (progressCallback != NULL) {
+		PyObject *callbackResult = PyObject_CallFunction(
+			progressCallback, "nn", (Py_ssize_t)0, (Py_ssize_t)realizationsArg);
+		if (callbackResult == NULL) {
+			goto streaming_compute_fail;
+		}
+		Py_DECREF(callbackResult);
+	}
+
+	int errorOccurred = 0;
+	npy_int64 completedRealizations = 0;
+	time_t lastProgressTime = time(NULL);
+	Py_BEGIN_ALLOW_THREADS
+#ifdef CV_USE_OPENMP
+	omp_set_num_threads((int)threadsArg);
+#endif
+	for (npy_int64 realizationIndex = 0; realizationIndex < (npy_int64)realizationsArg; realizationIndex++) {
+		uint64_t sampleRng = (uint64_t)seedArg ^
+			(UINT64_C(0x9e3779b97f4a7c15) * (uint64_t)(realizationIndex + 1));
+		if (sample_indices(sampledIndices, totalStubCount, edgeCount, withReplacement,
+				&sampleRng, sampleMap, sampleMapCapacity, (uint32_t)(realizationIndex + 1)) != 0) {
+			errorOccurred = 1;
+			break;
+		}
+
+#ifdef CV_USE_OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+		for (npy_int64 nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++) {
+			npy_int64 start = nodeOffsets[nodeIndex];
+			npy_int64 degree = nodeDegrees[nodeIndex];
+			double norm = 0.0;
+			for (npy_int64 i = 0; i < degree; i++) {
+				npy_int64 edgeIndex = sampledIndices[start + i];
+				double weight = weights ? weights[edgeIndex] : 1.0;
+				nodeItems[start + i].right = edgeRights[edgeIndex];
+				nodeItems[start + i].weight = weight;
+			}
+			npy_int64 uniqueCount = aggregate_weighted_rights(&nodeItems[start], degree);
+			nodeUniqueCounts[nodeIndex] = uniqueCount;
+			for (npy_int64 i = 0; i < uniqueCount; i++) {
+				double weight = nodeItems[start + i].weight;
+				norm += weight * weight;
+			}
+			nodeNorms[nodeIndex] = norm;
+		}
+
+#ifdef CV_USE_OPENMP
+#pragma omp parallel for schedule(guided, 256)
+#endif
+		for (npy_int64 groupIndex = 0; groupIndex < groupCount; groupIndex++) {
+			if (errorOccurred || !groupActive[groupIndex]) {
+				continue;
+			}
+			uint64_t pairRng = (uint64_t)seedArg ^
+				(UINT64_C(0xbf58476d1ce4e5b9) * (uint64_t)(realizationIndex + 1)) ^
+				(UINT64_C(0x94d049bb133111eb) * (uint64_t)(groupIndex + 1));
+			npy_int64 degreeIndexA = groupDegreeIndexA[groupIndex];
+			npy_int64 degreeIndexB = groupDegreeIndexB[groupIndex];
+			npy_int64 repA = 0;
+			npy_int64 repB = 0;
+			if (degreeIndexA == degreeIndexB) {
+				npy_int64 pairCount = ((npy_int64)repetitionCountArg * ((npy_int64)repetitionCountArg - 1)) / 2;
+				npy_int64 pairIndex = (npy_int64)bounded_random_u64(&pairRng, (uint64_t)pairCount);
+				npy_int64 seen = 0;
+				for (npy_int64 a = 0; a < (npy_int64)repetitionCountArg; a++) {
+					for (npy_int64 b = a + 1; b < (npy_int64)repetitionCountArg; b++) {
+						if (seen == pairIndex) {
+							repA = a;
+							repB = b;
+							a = (npy_int64)repetitionCountArg;
+							break;
+						}
+						seen++;
+					}
+				}
+			} else {
+				repA = (npy_int64)bounded_random_u64(&pairRng, (uint64_t)repetitionCountArg);
+				repB = (npy_int64)bounded_random_u64(&pairRng, (uint64_t)repetitionCountArg);
+			}
+			npy_int64 nodeA = degreeIndexA * (npy_int64)repetitionCountArg + repA;
+			npy_int64 nodeB = degreeIndexB * (npy_int64)repetitionCountArg + repB;
+			double similarity = weighted_range_cosine(
+				nodeItems,
+				nodeOffsets[nodeA], nodeUniqueCounts[nodeA],
+				nodeOffsets[nodeB], nodeUniqueCounts[nodeB],
+				nodeNorms[nodeA], nodeNorms[nodeB]);
+			groupNullSums[groupIndex] += similarity;
+			groupNullSqSums[groupIndex] += similarity * similarity;
+			groupNullCounts[groupIndex]++;
+			npy_int64 start = groupOffsets[groupIndex];
+			npy_int64 end = groupOffsets[groupIndex + 1];
+			npy_int64 aboveEnd = upper_bound_double(&sortedSimilarities[start],
+				end - start, similarity + 1e-12);
+			if (aboveEnd > 0) {
+				aboveDiff[start] += 1;
+				if (start + aboveEnd < end) {
+					aboveDiff[start + aboveEnd] -= 1;
+				}
+			}
+			if (pvalueScreenThreshold < 1.0 && pvalueScreenThreshold > 0.0 &&
+					similarity >= groupMaxThresholds[groupIndex]) {
+				aboveGroupMax[groupIndex]++;
+				if (((double)aboveGroupMax[groupIndex] + 1.0) >=
+						pvalueScreenThreshold * ((double)realizationsArg + 1.0)) {
+					groupScreenedPvalues[groupIndex] =
+						((double)aboveGroupMax[groupIndex] + 1.0) / ((double)realizationsArg + 1.0);
+					groupActive[groupIndex] = 0;
+				}
+			}
+		}
+		completedRealizations = realizationIndex + 1;
+		if (showProgress) {
+			time_t now = time(NULL);
+			if (difftime(now, lastProgressTime) >= progressIntervalSeconds ||
+					completedRealizations == (npy_int64)realizationsArg) {
+				lastProgressTime = now;
+				if (progressCallback != NULL) {
+					PyGILState_STATE gilState = PyGILState_Ensure();
+					PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+						(Py_ssize_t)completedRealizations, (Py_ssize_t)realizationsArg);
+					if (callbackResult == NULL) {
+						PyErr_Print();
+						errorOccurred = 1;
+					} else {
+						Py_DECREF(callbackResult);
+					}
+					PyGILState_Release(gilState);
+				}
+			}
+		}
+		if (errorOccurred) {
+			break;
+		}
+	}
+	Py_END_ALLOW_THREADS
+
+	if (errorOccurred) {
+		PyErr_SetString(PyExc_RuntimeError, "streaming C null model simulation failed.");
+		goto streaming_compute_fail;
+	}
+
+	for (npy_int64 groupIndex = 0; groupIndex < groupCount; groupIndex++) {
+		npy_int64 start = groupOffsets[groupIndex];
+		npy_int64 end = groupOffsets[groupIndex + 1];
+		npy_int64 running = 0;
+		if (groupScreenedPvalues[groupIndex] > 0.0) {
+			for (npy_int64 pos = start; pos < end; pos++) {
+				npy_int64 originalIndex = sortedOrder[pos];
+				pvalues[originalIndex] = groupScreenedPvalues[groupIndex];
+				nullSums[originalIndex] = groupNullSums[groupIndex];
+				nullSqSums[originalIndex] = groupNullSqSums[groupIndex];
+				nullCounts[originalIndex] = groupNullCounts[groupIndex];
+			}
+			continue;
+		}
+		for (npy_int64 pos = start; pos < end; pos++) {
+			running += aboveDiff[pos];
+			npy_int64 originalIndex = sortedOrder[pos];
+			pvalues[originalIndex] = ((double)running + 1.0) / ((double)groupNullCounts[groupIndex] + 1.0);
+			nullSums[originalIndex] = groupNullSums[groupIndex];
+			nullSqSums[originalIndex] = groupNullSqSums[groupIndex];
+			nullCounts[originalIndex] = groupNullCounts[groupIndex];
+		}
+	}
+
+	PyObject *streamingResult = Py_BuildValue(
+		"{s:N,s:N,s:N,s:N,s:n,s:n}",
+		"pvalues", pvaluesArray,
+		"null_sum", nullSumArray,
+		"null_sq_sum", nullSqSumArray,
+		"null_count", nullCountArray,
+		"realizations", completedRealizations,
+		"groups", groupCount);
+
+	free(edgeRights);
+	free(sampledIndices);
+	free(nodeItems);
+	free(nodeOffsets);
+	free(nodeDegrees);
+	free(nodeUniqueCounts);
+	free(nodeNorms);
+	free(groupDegreeIndexA);
+	free(groupDegreeIndexB);
+	free(sortedOrder);
+	free(sortedSimilarities);
+	free(aboveDiff);
+	free(groupNullSums);
+	free(groupNullSqSums);
+	free(groupNullCounts);
+	free(aboveGroupMax);
+	free(groupMaxThresholds);
+	free(groupScreenedPvalues);
+	free(groupActive);
+	free(sampleMap);
+	Py_XDECREF(edgesArray);
+	Py_XDECREF(weightsArray);
+	Py_XDECREF(degreePairsArray);
+	Py_XDECREF(groupOrderArray);
+	Py_XDECREF(groupOffsetsArray);
+	Py_XDECREF(originalSimilaritiesArray);
+	Py_XDECREF(uniqueDegreesArray);
+	return streamingResult;
+
+streaming_compute_fail:
+	Py_XDECREF(pvaluesArray);
+	Py_XDECREF(nullSumArray);
+	Py_XDECREF(nullSqSumArray);
+	Py_XDECREF(nullCountArray);
+	free(edgeRights);
+	free(sampledIndices);
+	free(nodeItems);
+	free(nodeOffsets);
+	free(nodeDegrees);
+	free(nodeUniqueCounts);
+	free(nodeNorms);
+	free(groupDegreeIndexA);
+	free(groupDegreeIndexB);
+	free(sortedOrder);
+	free(sortedSimilarities);
+	free(sortEntries);
+	free(aboveDiff);
+	free(groupNullSums);
+	free(groupNullSqSums);
+	free(groupNullCounts);
+	free(aboveGroupMax);
+	free(groupMaxThresholds);
+	free(groupScreenedPvalues);
+	free(groupActive);
+	free(sampleMap);
+streaming_fail:
+	Py_XDECREF(edgesArray);
+	Py_XDECREF(weightsArray);
+	Py_XDECREF(degreePairsArray);
+	Py_XDECREF(groupOrderArray);
+	Py_XDECREF(groupOffsetsArray);
+	Py_XDECREF(originalSimilaritiesArray);
+	Py_XDECREF(uniqueDegreesArray);
+	return NULL;
+}
+
+static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kwds) {
+	static char *kwlist[] = {
+		"bipartite_edges", "weights", "degree_pairs",
+		"group_order", "group_offsets", "original_similarities",
+		"realizations", "threads", "seed", "total_stub_count",
+		"show_progress", "progress_interval_seconds",
+		"pvalue_screen_threshold", "progress_callback", NULL};
+
+	PyObject *edgesObject = NULL;
+	PyObject *weightsObject = NULL;
+	PyObject *degreePairsObject = NULL;
+	PyObject *groupOrderObject = NULL;
+	PyObject *groupOffsetsObject = NULL;
+	PyObject *originalSimilaritiesObject = NULL;
+	PyArrayObject *edgesArray = NULL;
+	PyArrayObject *weightsArray = NULL;
+	PyArrayObject *degreePairsArray = NULL;
+	PyArrayObject *groupOrderArray = NULL;
+	PyArrayObject *groupOffsetsArray = NULL;
+	PyArrayObject *originalSimilaritiesArray = NULL;
+	Py_ssize_t realizationsArg = 0;
+	Py_ssize_t threadsArg = 1;
+	unsigned long long seedArg = 0;
+	Py_ssize_t totalStubCountArg = 0;
+	int showProgress = 0;
+	double progressIntervalSeconds = 30.0;
+	double pvalueScreenThreshold = 1.0;
+	PyObject *progressCallback = NULL;
+
+	if (!PyArg_ParseTupleAndKeywords(
+			args, kwds, "OOOOOOnnKn|iddO", kwlist,
+			&edgesObject, &weightsObject, &degreePairsObject,
+			&groupOrderObject, &groupOffsetsObject, &originalSimilaritiesObject,
+			&realizationsArg, &threadsArg, &seedArg, &totalStubCountArg,
+			&showProgress, &progressIntervalSeconds, &pvalueScreenThreshold,
+			&progressCallback)) {
+		return NULL;
+	}
+	if (progressCallback == Py_None) {
+		progressCallback = NULL;
+	}
+	if (progressCallback != NULL && !PyCallable_Check(progressCallback)) {
+		PyErr_SetString(PyExc_TypeError, "progress_callback must be callable or None.");
+		return NULL;
+	}
+
+	if (realizationsArg < 0) {
+		PyErr_SetString(PyExc_ValueError, "realizations must be non-negative.");
+		return NULL;
+	}
+	if (threadsArg <= 0) {
+		threadsArg = 1;
+	}
+	if (totalStubCountArg <= 0) {
+		PyErr_SetString(PyExc_ValueError, "total_stub_count must be positive.");
+		return NULL;
+	}
+
+	edgesArray = (PyArrayObject *)PyArray_FROM_OTF(edgesObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	degreePairsArray = (PyArrayObject *)PyArray_FROM_OTF(degreePairsObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	groupOrderArray = (PyArrayObject *)PyArray_FROM_OTF(groupOrderObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	groupOffsetsArray = (PyArrayObject *)PyArray_FROM_OTF(groupOffsetsObject, NPY_INT64, NPY_ARRAY_C_CONTIGUOUS);
+	originalSimilaritiesArray = (PyArrayObject *)PyArray_FROM_OTF(originalSimilaritiesObject, NPY_FLOAT64, NPY_ARRAY_C_CONTIGUOUS);
+	if (edgesArray == NULL || degreePairsArray == NULL ||
+			groupOrderArray == NULL || groupOffsetsArray == NULL || originalSimilaritiesArray == NULL) {
+		goto fail;
+	}
+	if (weightsObject != NULL && weightsObject != Py_None) {
+		weightsArray = (PyArrayObject *)PyArray_FROM_OTF(weightsObject, NPY_FLOAT64, NPY_ARRAY_C_CONTIGUOUS);
+		if (weightsArray == NULL) {
+			goto fail;
+		}
+	}
+
+	if (PyArray_NDIM(edgesArray) != 2 || PyArray_DIM(edgesArray, 1) != 2) {
+		PyErr_SetString(PyExc_ValueError, "bipartite_edges must have shape (n, 2).");
+		goto fail;
+	}
+	if (PyArray_NDIM(degreePairsArray) != 2 || PyArray_DIM(degreePairsArray, 1) != 2) {
+		PyErr_SetString(PyExc_ValueError, "degree_pairs must have shape (g, 2).");
+		goto fail;
+	}
+	if (PyArray_NDIM(groupOrderArray) != 1 ||
+			PyArray_NDIM(groupOffsetsArray) != 1 || PyArray_NDIM(originalSimilaritiesArray) != 1) {
+		PyErr_SetString(PyExc_ValueError, "group_order, group_offsets, and original_similarities must be one-dimensional.");
+		goto fail;
+	}
+
+	npy_int64 edgeCount = (npy_int64)PyArray_DIM(edgesArray, 0);
+	npy_int64 groupCount = (npy_int64)PyArray_DIM(degreePairsArray, 0);
+	npy_int64 originalCount = (npy_int64)PyArray_DIM(originalSimilaritiesArray, 0);
+	if ((npy_int64)PyArray_DIM(groupOrderArray, 0) != originalCount ||
+			(npy_int64)PyArray_DIM(groupOffsetsArray, 0) != groupCount + 1) {
+		PyErr_SetString(PyExc_ValueError, "group array dimensions are inconsistent with original similarities.");
+		goto fail;
+	}
+	if (weightsArray != NULL && (npy_int64)PyArray_DIM(weightsArray, 0) != edgeCount) {
+		PyErr_SetString(PyExc_ValueError, "weights length must match bipartite_edges length.");
+		goto fail;
+	}
+
+	npy_intp outDims[1] = {originalCount};
+	PyArrayObject *pvaluesArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_FLOAT64, 0);
+	PyArrayObject *nullSumArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_FLOAT64, 0);
+	PyArrayObject *nullSqSumArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_FLOAT64, 0);
+	PyArrayObject *nullCountArray = (PyArrayObject *)PyArray_ZEROS(1, outDims, NPY_INT64, 0);
+	if (pvaluesArray == NULL || nullSumArray == NULL || nullSqSumArray == NULL || nullCountArray == NULL) {
+		Py_XDECREF(pvaluesArray);
+		Py_XDECREF(nullSumArray);
+		Py_XDECREF(nullSqSumArray);
+		Py_XDECREF(nullCountArray);
+		goto fail;
+	}
+
+	npy_int64 *edges = (npy_int64 *)PyArray_DATA(edgesArray);
+	double *weights = weightsArray != NULL ? (double *)PyArray_DATA(weightsArray) : NULL;
+	npy_int64 *degreePairs = (npy_int64 *)PyArray_DATA(degreePairsArray);
+	npy_int64 *groupOrder = (npy_int64 *)PyArray_DATA(groupOrderArray);
+	npy_int64 *groupOffsets = (npy_int64 *)PyArray_DATA(groupOffsetsArray);
+	double *originalSimilarities = (double *)PyArray_DATA(originalSimilaritiesArray);
+	double *pvalues = (double *)PyArray_DATA(pvaluesArray);
+	double *nullSums = (double *)PyArray_DATA(nullSumArray);
+	double *nullSqSums = (double *)PyArray_DATA(nullSqSumArray);
+	npy_int64 *nullCounts = (npy_int64 *)PyArray_DATA(nullCountArray);
+
+	npy_int64 *edgeRights = (npy_int64 *)malloc((size_t)edgeCount * sizeof(npy_int64));
+	GroupScheduleEntry *groupSchedule = (GroupScheduleEntry *)malloc((size_t)groupCount * sizeof(GroupScheduleEntry));
+	if (edgeRights == NULL || groupSchedule == NULL) {
+		Py_XDECREF(pvaluesArray);
+		Py_XDECREF(nullSumArray);
+		Py_XDECREF(nullSqSumArray);
+		Py_XDECREF(nullCountArray);
+		free(edgeRights);
+		free(groupSchedule);
+		PyErr_NoMemory();
+		goto fail;
+	}
+	for (npy_int64 i = 0; i < edgeCount; i++) {
+		edgeRights[i] = edges[2 * i + 1];
+	}
+	for (npy_int64 groupIndex = 0; groupIndex < groupCount; groupIndex++) {
+		groupSchedule[groupIndex].groupIndex = groupIndex;
+		groupSchedule[groupIndex].sampleCount =
+			degreePairs[2 * groupIndex] + degreePairs[2 * groupIndex + 1];
+	}
+	qsort(groupSchedule, (size_t)groupCount, sizeof(GroupScheduleEntry), compare_group_schedule);
+	if (showProgress) {
+		fprintf(stderr,
+			"C null model pvalues setup: groups=%ld original=%ld realizations=%ld threads=%ld sampleCount[min,max]=[%ld,%ld]\n",
+			(long)groupCount, (long)originalCount, (long)realizationsArg, (long)threadsArg,
+			(long)(groupCount > 0 ? groupSchedule[0].sampleCount : 0),
+			(long)(groupCount > 0 ? groupSchedule[groupCount - 1].sampleCount : 0));
+		fflush(stderr);
+	}
+
+	int errorOccurred = 0;
+	npy_int64 completedGroups = 0;
+	npy_int64 completedRealizations = 0;
+	npy_int64 totalRealizationWork = groupCount * (npy_int64)realizationsArg;
+	time_t startTime = time(NULL);
+	time_t lastProgressTime = startTime;
+	if (progressCallback != NULL) {
+		PyObject *callbackResult = PyObject_CallFunction(
+			progressCallback, "nn", (Py_ssize_t)0, (Py_ssize_t)totalRealizationWork);
+		if (callbackResult == NULL) {
+			Py_XDECREF(pvaluesArray);
+			Py_XDECREF(nullSumArray);
+			Py_XDECREF(nullSqSumArray);
+			Py_XDECREF(nullCountArray);
+			free(edgeRights);
+			free(groupSchedule);
+			goto fail;
+		}
+		Py_DECREF(callbackResult);
+	}
+
+	Py_BEGIN_ALLOW_THREADS
+#ifdef CV_USE_OPENMP
+	omp_set_num_threads((int)threadsArg);
+#pragma omp parallel for schedule(dynamic)
+#endif
+	for (npy_int64 scheduleIndex = 0; scheduleIndex < groupCount; scheduleIndex++) {
+		if (errorOccurred) {
+			continue;
+		}
+		npy_int64 groupIndex = groupSchedule[scheduleIndex].groupIndex;
+		npy_int64 degreeA = degreePairs[2 * groupIndex];
+		npy_int64 degreeB = degreePairs[2 * groupIndex + 1];
+		npy_int64 sampleCount = degreeA + degreeB;
+		npy_int64 groupStart = groupOffsets[groupIndex];
+		npy_int64 groupEnd = groupOffsets[groupIndex + 1];
+		int withReplacement = edgeCount < (npy_int64)totalStubCountArg;
+		double *nullSimilarities = NULL;
+		npy_int64 *sampledIndices = NULL;
+		SampleMapEntry *sampleMap = NULL;
+		CosineMapEntry *cosineMap = NULL;
+		npy_int64 *touchedSlots = NULL;
+		size_t sampleMapCapacity = next_power_of_two((size_t)(sampleCount * 4 + 16));
+		size_t cosineMapCapacity = next_power_of_two((size_t)(sampleCount * 4 + 16));
+		double nullSum = 0.0;
+		double nullSqSum = 0.0;
+		double groupMaxSimilarity = -INFINITY;
+		double groupMaxThreshold = -INFINITY;
+		npy_int64 aboveGroupMax = 0;
+		npy_int64 actualRealizations = 0;
+		int stoppedByScreen = 0;
+		uint64_t rngState = (uint64_t)seedArg ^
+			(UINT64_C(0x9e3779b97f4a7c15) * (uint64_t)(groupIndex + 1));
+
+		nullSimilarities = (double *)malloc((size_t)realizationsArg * sizeof(double));
+		sampledIndices = (npy_int64 *)malloc((size_t)sampleCount * sizeof(npy_int64));
+		sampleMap = (SampleMapEntry *)calloc(sampleMapCapacity, sizeof(SampleMapEntry));
+		cosineMap = (CosineMapEntry *)calloc(cosineMapCapacity, sizeof(CosineMapEntry));
+		touchedSlots = (npy_int64 *)malloc((size_t)sampleCount * sizeof(npy_int64));
+		if (nullSimilarities == NULL || sampledIndices == NULL || sampleMap == NULL ||
+				cosineMap == NULL || (sampleCount > 0 && touchedSlots == NULL)) {
+#ifdef CV_USE_OPENMP
+#pragma omp atomic write
+#endif
+			errorOccurred = 1;
+			free(nullSimilarities);
+			free(sampledIndices);
+			free(sampleMap);
+			free(cosineMap);
+			free(touchedSlots);
+			continue;
+		}
+		for (npy_int64 pos = groupStart; pos < groupEnd; pos++) {
+			npy_int64 originalIndex = groupOrder[pos];
+			if (originalSimilarities[originalIndex] > groupMaxSimilarity) {
+				groupMaxSimilarity = originalSimilarities[originalIndex];
+			}
+		}
+		groupMaxThreshold = groupMaxSimilarity - 1e-12;
+
+		for (npy_int64 realizationIndex = 0; realizationIndex < (npy_int64)realizationsArg; realizationIndex++) {
+			double similarity = 0.0;
+			if (sample_indices(sampledIndices, sampleCount, edgeCount, withReplacement,
+					&rngState, sampleMap, sampleMapCapacity, (uint32_t)(realizationIndex + 1)) != 0) {
+#ifdef CV_USE_OPENMP
+#pragma omp atomic write
+#endif
+				errorOccurred = 1;
+				break;
+			}
+			similarity = sampled_pair_cosine_hashed(
+				degreeA, degreeB, sampledIndices, edgeRights, weights,
+				cosineMap, touchedSlots, cosineMapCapacity, (uint32_t)(realizationIndex + 1));
+			if (similarity < 0.0) {
+#ifdef CV_USE_OPENMP
+#pragma omp atomic write
+#endif
+				errorOccurred = 1;
+				break;
+			}
+			nullSimilarities[realizationIndex] = similarity;
+			nullSum += similarity;
+			nullSqSum += similarity * similarity;
+			actualRealizations = realizationIndex + 1;
+			if (pvalueScreenThreshold < 1.0 && pvalueScreenThreshold > 0.0 &&
+					similarity >= groupMaxThreshold) {
+				aboveGroupMax++;
+				if (((double)aboveGroupMax + 1.0) >=
+						pvalueScreenThreshold * ((double)realizationsArg + 1.0)) {
+					stoppedByScreen = 1;
+					break;
+				}
+			}
+				if (((realizationIndex + 1) % 16) == 0) {
+#ifdef CV_USE_OPENMP
+#pragma omp atomic
+#endif
+				completedRealizations += 16;
+				if (showProgress) {
+					time_t now = time(NULL);
+#ifdef CV_USE_OPENMP
+#pragma omp critical(null_model_progress)
+#endif
+					{
+						if (difftime(now, lastProgressTime) >= progressIntervalSeconds) {
+							lastProgressTime = now;
+							if (progressCallback != NULL) {
+								PyGILState_STATE gilState = PyGILState_Ensure();
+								PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+									(Py_ssize_t)completedRealizations, (Py_ssize_t)totalRealizationWork);
+								if (callbackResult == NULL) {
+									PyErr_Print();
+									errorOccurred = 1;
+								} else {
+									Py_DECREF(callbackResult);
+								}
+								PyGILState_Release(gilState);
+							}
+						}
+					}
+				}
+				if (errorOccurred) {
+					break;
+				}
+			}
+		}
+		npy_int64 remainingRealizations = actualRealizations % 16;
+		if (remainingRealizations != 0) {
+#ifdef CV_USE_OPENMP
+#pragma omp atomic
+#endif
+			completedRealizations += remainingRealizations;
+		}
+		if (stoppedByScreen && actualRealizations < (npy_int64)realizationsArg) {
+#ifdef CV_USE_OPENMP
+#pragma omp atomic
+#endif
+			completedRealizations += (npy_int64)realizationsArg - actualRealizations;
+		}
+
+		if (!errorOccurred) {
+			if (stoppedByScreen) {
+				double screenedPvalue = ((double)aboveGroupMax + 1.0) / ((double)realizationsArg + 1.0);
+				for (npy_int64 pos = groupStart; pos < groupEnd; pos++) {
+					npy_int64 originalIndex = groupOrder[pos];
+					pvalues[originalIndex] = screenedPvalue;
+					nullSums[originalIndex] = nullSum;
+					nullSqSums[originalIndex] = nullSqSum;
+					nullCounts[originalIndex] = actualRealizations;
+				}
+			} else {
+				qsort(nullSimilarities, (size_t)actualRealizations, sizeof(double), compare_double);
+				for (npy_int64 pos = groupStart; pos < groupEnd; pos++) {
+					npy_int64 originalIndex = groupOrder[pos];
+					double threshold = originalSimilarities[originalIndex] - 1e-12;
+					npy_int64 below = lower_bound_double(nullSimilarities, actualRealizations,
+						threshold);
+					npy_int64 aboveOrEqual = actualRealizations - below;
+					pvalues[originalIndex] = ((double)aboveOrEqual + 1.0) / ((double)actualRealizations + 1.0);
+					nullSums[originalIndex] = nullSum;
+					nullSqSums[originalIndex] = nullSqSum;
+					nullCounts[originalIndex] = actualRealizations;
+				}
+			}
+		}
+
+		free(nullSimilarities);
+		free(sampledIndices);
+		free(sampleMap);
+		free(cosineMap);
+		free(touchedSlots);
+
+#ifdef CV_USE_OPENMP
+#pragma omp atomic
+#endif
+		completedGroups++;
+		if (showProgress) {
+			time_t now = time(NULL);
+			int shouldPrint = 0;
+#ifdef CV_USE_OPENMP
+#pragma omp critical(null_model_progress)
+#endif
+			{
+				if (difftime(now, lastProgressTime) >= progressIntervalSeconds || completedGroups == groupCount) {
+					lastProgressTime = now;
+					shouldPrint = 1;
+				}
+				if (shouldPrint) {
+					if (progressCallback != NULL) {
+						npy_int64 progressValue = completedGroups == groupCount ?
+							totalRealizationWork : completedRealizations;
+						PyGILState_STATE gilState = PyGILState_Ensure();
+						PyObject *callbackResult = PyObject_CallFunction(progressCallback, "nn",
+							(Py_ssize_t)progressValue, (Py_ssize_t)totalRealizationWork);
+						if (callbackResult == NULL) {
+							PyErr_Print();
+							errorOccurred = 1;
+						} else {
+							Py_DECREF(callbackResult);
+						}
+						PyGILState_Release(gilState);
+					} else {
+						double elapsed = difftime(now, startTime);
+						double rate = elapsed > 0.0 ? (double)completedGroups / elapsed : 0.0;
+						fprintf(stderr, "C null model: %ld/%ld groups complete (%.2f groups/sec)\n",
+							(long)completedGroups, (long)groupCount, rate);
+						fflush(stderr);
+					}
+				}
+			}
+		}
+	}
+	Py_END_ALLOW_THREADS
+
+	free(edgeRights);
+	free(groupSchedule);
+
+	if (errorOccurred) {
+		Py_XDECREF(pvaluesArray);
+		Py_XDECREF(nullSumArray);
+		Py_XDECREF(nullSqSumArray);
+		Py_XDECREF(nullCountArray);
+		PyErr_SetString(PyExc_RuntimeError, "C null model simulation failed, likely due to memory allocation failure.");
+		goto fail;
+	}
+
+	PyObject *result = Py_BuildValue(
+		"{s:N,s:N,s:N,s:N,s:n,s:n}",
+		"pvalues", pvaluesArray,
+		"null_sum", nullSumArray,
+		"null_sq_sum", nullSqSumArray,
+		"null_count", nullCountArray,
+		"realizations", realizationsArg,
+		"groups", groupCount);
+
+	Py_XDECREF(edgesArray);
+	Py_XDECREF(weightsArray);
+	Py_XDECREF(degreePairsArray);
+	Py_XDECREF(groupOrderArray);
+	Py_XDECREF(groupOffsetsArray);
+	Py_XDECREF(originalSimilaritiesArray);
+	return result;
+
+fail:
+	Py_XDECREF(edgesArray);
+	Py_XDECREF(weightsArray);
+	Py_XDECREF(degreePairsArray);
+	Py_XDECREF(groupOrderArray);
+	Py_XDECREF(groupOffsetsArray);
+	Py_XDECREF(originalSimilaritiesArray);
+	return NULL;
+}
+
 static PyMethodDef methods[] = {
 	{"cosine", (PyCFunction)cosine, METH_VARARGS | METH_KEYWORDS, "Calculate cosine similarity with threshold."},
+	{"estimate_idf_weights_shuffled", (PyCFunction)estimate_idf_weights_shuffled, METH_VARARGS | METH_KEYWORDS, "Estimate shuffled IDF edge weights in C."},
+	{"null_model_groups", (PyCFunction)null_model_groups, METH_VARARGS | METH_KEYWORDS, "Build degree-pair groups for null-model similarities."},
+	{"null_model_pvalues_streaming", (PyCFunction)null_model_pvalues_streaming, METH_VARARGS | METH_KEYWORDS, "Calculate normalized null-model p-values by streaming realizations."},
+	{"null_model_pvalues", (PyCFunction)null_model_pvalues, METH_VARARGS | METH_KEYWORDS, "Calculate null-model p-values for bipartite cosine similarities."},
 	{NULL, NULL, 0, NULL},
 };
 

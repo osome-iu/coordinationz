@@ -58,7 +58,9 @@ def createNetworkFromNullModelOutput(nullModelOutput,
         progressbar.set_description("Setting edge attributes")
     
     edgeAttributes = {}
-    edgeAttributes["weight"] = np.array(nullModelOutput["similarities"])
+    similarities = np.array(nullModelOutput["similarities"])
+    edgeAttributes["weight"] = similarities
+    edgeAttributes["similarity"] = similarities
     
     if("pvalues" in nullModelOutput and usePValueWeights):
         edgeAttributes["weight"] = 1.0-np.array(nullModelOutput["pvalues"])
@@ -93,6 +95,7 @@ def createNetworkFromNullModelOutput(nullModelOutput,
 
         edges = edges[edgesMask, :]
         edgeAttributes["weight"] = edgeAttributes["weight"][edgesMask]
+        edgeAttributes["similarity"] = edgeAttributes["similarity"][edgesMask]
         if("pvalues" in nullModelOutput):
             edgeAttributes["pvalue"] = edgeAttributes["pvalue"][edgesMask]
         if("quantiles" in nullModelOutput):
@@ -205,3 +208,19 @@ def getNetworkTables(gForTable, currentNodes):
         edgesTable[key] = gForTable.es[key]
     return {"nodes":nodesTable,"edges":edgesTable}
     # save a table with the nodes and their attributes
+
+
+def save_xnet(graph, path):
+    """Save an indicator or ranking graph, including graphs with no edges."""
+    from pathlib import Path
+    import xnetwork as xn
+
+    if not graph.vcount():
+        Path(path).write_text(
+            '#vertices 0\n#edges nonweighted undirected\n#v "Label" s\n#v "category" s\n',
+            encoding="utf-8",
+        )
+        return
+    # xnetwork infers property types from the first edge.
+    omitted = graph.edge_attributes() if not graph.ecount() else []
+    xn.save(graph, path, ignoredEdgeAtts=omitted)

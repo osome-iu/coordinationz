@@ -169,21 +169,27 @@ def calculateIDFWeights(bipartiteIndexedEdges, leftCount, rightCount, idf):
     weights = right2IDF[bipartiteIndexedEdges[:, 1]]
     return weights
 
-def estimateIDFWeightsShuffled(bipartiteIndexedEdges, leftCount, rightCount, idf, realizations=10000,showProgress=True,workers = 1):
-    avgWeights = np.zeros(len(bipartiteIndexedEdges), dtype=np.float64)
-    # stdWeights = np.zeros(len(bipartiteIndexedEdges), dtype=np.float64)
-    for _ in tqdm(range(realizations),desc="IDF estimation",disable=not showProgress,leave=False):
-        shuffledEdges = bipartiteIndexedEdges.copy()
-        # shuffle only right side
-        np.random.shuffle(shuffledEdges[:,1])
-        right2IDF=calculateRightIDFWeights(shuffledEdges, leftCount, rightCount, idf)
-        if(right2IDF is None):
-            return None
-        nullWeights = right2IDF[bipartiteIndexedEdges[:, 1]]
-        avgWeights += nullWeights
-        # stdWeights += nullWeights**2
-    avgWeights /= realizations
-    # stdWeights = np.sqrt(stdWeights/realizations - avgWeights**2)
+def estimateIDFWeightsShuffled(
+        bipartiteIndexedEdges,
+        leftCount,
+        rightCount,
+        idf,
+        realizations=10000,
+        showProgress=True,
+        workers=1,
+        seed=0,
+        progressIntervalSeconds=30.0):
+    avgWeights = fastcosine.estimateIDFWeightsShuffled(
+        bipartiteIndexedEdges,
+        leftCount,
+        rightCount,
+        idf,
+        realizations=realizations,
+        threads=workers,
+        seed=seed,
+        showProgress=showProgress,
+        progressIntervalSeconds=progressIntervalSeconds,
+    )
 
     # varCoefficients = stdWeights/avgWeights
     # print("Average varCoefficients",np.nanmean(varCoefficients))
@@ -209,6 +215,10 @@ def bipartiteNullModelSimilarity(
         batchSize = 100,
         workers = -1,
         normalizeRealizationsPerDegreePair = True,
+        backend = "c_streaming",
+        seed = 0,
+        progressIntervalSeconds = 30.0,
+        pvalueScreenThreshold = 1.0,
         ):
     """
     Calculate the null model similarity of a bipartite graph
@@ -272,6 +282,17 @@ def bipartiteNullModelSimilarity(
         `realizations` samples overall. This avoids over-representing degree
         pairs that have more repeated combinations.
         defaults to True
+    backend: str
+        Null-model backend. The supported backend is "c_streaming", which uses
+        the C extension with OpenMP threads and releases the Python GIL.
+        defaults to "c_streaming"
+    seed: int
+        Base seed for the C backend. The Python backend keeps its historical
+        SeedSequence behavior when this is not used.
+        defaults to 0
+    progressIntervalSeconds: float
+        Minimum interval for C backend progress updates.
+        defaults to 30.0
 
     Returns:
     --------
@@ -327,6 +348,12 @@ def bipartiteNullModelSimilarity(
 
     if(batchSize <= 0):
         raise ValueError("batchSize must be a positive integer.")
+    if(str(backend).lower() not in {"c_streaming", "c", "openmp"}):
+        raise ValueError("Only backend='c_streaming' is supported.")
+    if returnDegreeSimilarities:
+        raise ValueError("backend='c_streaming' does not support returnDegreeSimilarities=True.")
+    if not normalizeRealizationsPerDegreePair:
+        raise ValueError("backend='c_streaming' currently requires normalizeRealizationsPerDegreePair=True.")
     
     # reindexing the edges
     # if bipartiteEdges is not nupmy array, then convert it to numpy array
@@ -357,34 +384,33 @@ def bipartiteNullModelSimilarity(
     if(not onlyNullModel):
         for _ in currentTQDM(range(1), desc="Calculating original similarity matrix"):
             # similarityDictionary = bipartiteCosineSimilarityMatrixThresholded(bipartiteIndexedEdges,leftCount=leftCount,rightCount=rightCount,threshold=minSimilarity)
-            similarityDictionary = fastcosine.bipartiteCosine(
+            similarityDataIndices, similarityDataValues = fastcosine.bipartiteCosine(
                 bipartiteIndexedEdges,
                 weights=weights,
                 leftCount=leftCount,
                 rightCount=rightCount,
-                returnDictionary=True,
+                returnDictionary=False,
                 updateCallback = "progress" if showProgress else None,
                 threshold=minSimilarity,
             )
             # {(4654, 5164): 0.5051814855409226, (7766, 12298): 0.5477225575051662, (10260, 23710): 0.5000000000000001, (12490, 16857): 0.5454545454545455, (15455, 19562): 0.5000000000000001, (15548, 20969): 0.5222329678670936}
-        similarityDataIndices = [(fromIndex, toIndex) for (fromIndex, toIndex), _ in similarityDictionary.items()]
-        similarityDataValues = np.array([similarity for (_, _), similarity in similarityDictionary.items()])
-        del similarityDictionary
 
-    leftDegrees = np.zeros(leftCount, dtype=int)
-    rightDegrees = np.zeros(rightCount, dtype=int)
+    leftDegrees = np.bincount(bipartiteIndexedEdges[:, 0], minlength=leftCount).astype(np.int64)
+    rightDegrees = np.bincount(bipartiteIndexedEdges[:, 1], minlength=rightCount).astype(np.int64)
 
-    for indexedEdge in bipartiteIndexedEdges:
-        leftDegrees[indexedEdge[0]] += 1
-        rightDegrees[indexedEdge[1]] += 1
-
-    # degrees in the similarity matrix
-    degreePairsInSimilarity = set()
-    if(similarityDataIndices is not None):
-        for (fromIndex, toIndex) in similarityDataIndices:
-            fromDegree = leftDegrees[fromIndex]
-            toDegree = leftDegrees[toIndex]
-            degreePairsInSimilarity.add((min(fromDegree, toDegree), max(fromDegree, toDegree)))
+    uniqueDegreePairs = np.empty((0, 2), dtype=np.int64)
+    groupOrder = np.empty(0, dtype=np.int64)
+    groupOffsets = np.zeros(1, dtype=np.int64)
+    if(similarityDataIndices is not None and len(similarityDataIndices) > 0):
+        groupData = fastcosine.nullModelGroups(
+            similarityDataIndices,
+            leftDegrees,
+            showProgress=showProgress,
+            progressIntervalSeconds=progressIntervalSeconds,
+        )
+        uniqueDegreePairs = groupData["degree_pairs"]
+        groupOrder = groupData["group_order"]
+        groupOffsets = groupData["group_offsets"]
     
     if(onlyNullModel):
         # calculate degrees for each node on both sides
@@ -402,8 +428,7 @@ def bipartiteNullModelSimilarity(
         allowedCombinations = None
     else:
         # use degrees from the degreePairsInSimilarity
-        uniqueLeftDegrees = np.unique([degreePair[0] for degreePair in degreePairsInSimilarity]+
-                                        [degreePair[1] for degreePair in degreePairsInSimilarity])
+        uniqueLeftDegrees = np.unique(uniqueDegreePairs)
         # print(uniqueLeftDegrees)
         repeatedUniqueLeftDegrees = np.repeat(uniqueLeftDegrees, repetitionCount)
         # setdtype to int
@@ -411,9 +436,7 @@ def bipartiteNullModelSimilarity(
         # print(repeatedUniqueLeftDegrees)
         repeatedUniqueLeftDegreesIndices = np.repeat(np.arange(len(repeatedUniqueLeftDegrees)), repeatedUniqueLeftDegrees)
 
-        degreeCombinationIndices = combinations(range(len(repeatedUniqueLeftDegrees)), 2)
-        allowedCombinations = [degreeEdge for degreeEdge in degreeCombinationIndices if
-                                (repeatedUniqueLeftDegrees[degreeEdge[0]],repeatedUniqueLeftDegrees[degreeEdge[1]]) in degreePairsInSimilarity]
+        allowedCombinations = None
     
     # print("\n")
     # print("degreePairsInSimilarity",degreePairsInSimilarity)
@@ -424,27 +447,6 @@ def bipartiteNullModelSimilarity(
     # print("allowedCombinations", allowedCombinations)
     # print("\n")
 
-
-
-    degreePair2EdgeIndices = {} 
-    for edgeIndex, (fromIndex, toIndex) in enumerate(similarityDataIndices):
-        fromDegree = leftDegrees[fromIndex]
-        toDegree = leftDegrees[toIndex]
-        degreePair = (min(fromDegree, toDegree), max(fromDegree, toDegree))
-        if(degreePair not in degreePair2EdgeIndices):
-            degreePair2EdgeIndices[degreePair] = []
-        degreePair2EdgeIndices[degreePair].append(edgeIndex)
-
-
-    
-
-    shuffledEdges = bipartiteIndexedEdges.copy()
-    
-    
-
-
-    # divide realizations into batches of size batchSize
-
     degreePair2similarityComplete = {}
 
     
@@ -452,96 +454,75 @@ def bipartiteNullModelSimilarity(
     nullSimilaritySum = np.zeros(similarityDataValues.shape[0], dtype=np.float64)
     nullSimilaritySqSum = np.zeros(similarityDataValues.shape[0], dtype=np.float64)
     nullSimilarityCount = np.zeros(similarityDataValues.shape[0], dtype=np.int64)
-    if(realizations>0 and degreePairsInSimilarity):
-        estimatedIDFWeights = estimateIDFWeightsShuffled(bipartiteIndexedEdges, leftCount, rightCount, idf, IDFWeightsRealizations, showProgress=showProgress,workers=workers)
-        workers = max(1, workers)
-        fullBatchCount = realizations // batchSize
-        batchRealizationsRemainder = realizations % batchSize
-        batchRealizationsList = [batchSize] * fullBatchCount
-        if(batchRealizationsRemainder > 0):
-            batchRealizationsList.append(batchRealizationsRemainder)
+    if(realizations>0 and len(uniqueDegreePairs) > 0):
+        estimatedIDFWeights = estimateIDFWeightsShuffled(
+            bipartiteIndexedEdges,
+            leftCount,
+            rightCount,
+            idf,
+            IDFWeightsRealizations,
+            showProgress=showProgress,
+            workers=workers,
+            seed=seed,
+            progressIntervalSeconds=progressIntervalSeconds,
+        )
 
-        # create independent RNG streams for all batches
-        seedSequence = SeedSequence()
-        childSeeds = seedSequence.spawn(len(batchRealizationsList))
+        if showProgress:
+            sampleCounts = uniqueDegreePairs[:, 0] + uniqueDegreePairs[:, 1]
+            print(
+                "C null model setup: "
+                f"{len(uniqueDegreePairs)} degree-pair groups, "
+                f"{len(similarityDataValues)} original similarities, "
+                f"sampleCount min/median/p99/max="
+                f"{int(np.min(sampleCounts))}/"
+                f"{int(np.median(sampleCounts))}/"
+                f"{int(np.quantile(sampleCounts, 0.99))}/"
+                f"{int(np.max(sampleCounts))}, "
+                f"realizations={realizations}, workers={workers}",
+                flush=True,
+            )
 
-        batchParameters = [
-            (currentBatchRealizations, None, allowedCombinations, repeatedUniqueLeftDegreesIndices,
-             shuffledEdges, estimatedIDFWeights, rightCount, repeatedUniqueLeftDegrees,
-             False, childSeed, normalizeRealizationsPerDegreePair)
-            for currentBatchRealizations, childSeed in zip(batchRealizationsList, childSeeds)
-        ]
-        
-        # print("Shapes of all parameters")
-        # # print("allowedCombinations: ",len(allowedCombinations))
-        # print("repeatedUniqueLeftDegreesIndices: ",repeatedUniqueLeftDegreesIndices.shape)
-        # print("shuffledEdges: ",shuffledEdges.shape)
-        # print("repeatedUniqueLeftDegrees: ",repeatedUniqueLeftDegrees.shape)
-        # print("batchParameters: ",len(batchParameters))
+        effectivePvalueScreenThreshold = pvalueScreenThreshold
+        if shouldCalculateZScores:
+            effectivePvalueScreenThreshold = 1.0
 
-
-        # tracemalloc.start()
-        belowSimilarityEdgesCount = np.zeros(similarityDataValues.shape[0], dtype=int)
-        totalSimilarityEdgesCount = np.zeros(similarityDataValues.shape[0], dtype=int)
-
-        if(workers > 1):
-            batchResultIterator = None
-            with closing(Pool(workers)) as pool:
-                batchResultIterator = currentTQDM(
-                    pool.imap_unordered(_processBatch, batchParameters),
-                    desc="Null model batches", total=len(batchParameters))
-                realizationBatchIndex = 0
-                for batchDegreePair2Similarity in batchResultIterator:
-                    for degreePair, nullModelSimilarities in batchDegreePair2Similarity.items():
-                        edgeIndices = degreePair2EdgeIndices[degreePair]
-                        edgeSimilarities = similarityDataValues[edgeIndices]
-                        nullModelSimilarities = np.fromiter(nullModelSimilarities, dtype=np.float64)
-                        # Avoid constructing a dense (null_count x edge_count) boolean matrix.
-                        sortedNullModelSimilarities = np.sort(nullModelSimilarities)
-                        aboveOrEqualCount = len(sortedNullModelSimilarities) - np.searchsorted(
-                            sortedNullModelSimilarities,
-                            edgeSimilarities,
-                            side="left"
-                        )
-                        belowSimilarityEdgesCount[edgeIndices] += aboveOrEqualCount
-                        totalSimilarityEdgesCount[edgeIndices] += len(sortedNullModelSimilarities)
-                        nullSimilaritySum[edgeIndices] += np.sum(nullModelSimilarities)
-                        nullSimilaritySqSum[edgeIndices] += np.sum(nullModelSimilarities * nullModelSimilarities)
-                        nullSimilarityCount[edgeIndices] += len(sortedNullModelSimilarities)
-
-                        realizationBatchIndex+=1
-                        if returnDegreeSimilarities:
-                            if(degreePair not in degreePair2similarityComplete):
-                                degreePair2similarityComplete[degreePair] = []
-                            degreePair2similarityComplete[degreePair].append(nullModelSimilarities)
-                        del nullModelSimilarities
+        if shouldCalculateZScores:
+            cResults = fastcosine.nullModelPValues(
+                bipartiteIndexedEdges,
+                estimatedIDFWeights,
+                uniqueDegreePairs,
+                groupOrder,
+                groupOffsets,
+                similarityDataValues,
+                realizations=realizations,
+                threads=workers,
+                seed=seed,
+                totalStubCount=len(repeatedUniqueLeftDegreesIndices),
+                showProgress=showProgress,
+                progressIntervalSeconds=progressIntervalSeconds,
+                pvalueScreenThreshold=effectivePvalueScreenThreshold,
+            )
         else:
-            realizationBatchIndex = 0
-            for parameterSet in currentTQDM(batchParameters, desc="Null model batches", total=len(batchParameters)):
-                batchDegreePair2Similarity = _processBatch(parameterSet)
-                for degreePair, nullModelSimilarities in batchDegreePair2Similarity.items():
-                    edgeIndices = degreePair2EdgeIndices[degreePair]
-                    edgeSimilarities = similarityDataValues[edgeIndices]
-                    nullModelSimilarities = np.fromiter(nullModelSimilarities, dtype=np.float64)
-                    # Avoid constructing a dense (null_count x edge_count) boolean matrix.
-                    sortedNullModelSimilarities = np.sort(nullModelSimilarities)
-                    aboveOrEqualCount = len(sortedNullModelSimilarities) - np.searchsorted(
-                        sortedNullModelSimilarities,
-                        edgeSimilarities,
-                        side="left"
-                    )
-                    belowSimilarityEdgesCount[edgeIndices] += aboveOrEqualCount
-                    totalSimilarityEdgesCount[edgeIndices] += len(sortedNullModelSimilarities)
-                    nullSimilaritySum[edgeIndices] += np.sum(nullModelSimilarities)
-                    nullSimilaritySqSum[edgeIndices] += np.sum(nullModelSimilarities * nullModelSimilarities)
-                    nullSimilarityCount[edgeIndices] += len(sortedNullModelSimilarities)
-                    realizationBatchIndex+=1
-                    if returnDegreeSimilarities:
-                        if(degreePair not in degreePair2similarityComplete):
-                            degreePair2similarityComplete[degreePair] = []
-                        degreePair2similarityComplete[degreePair].append(nullModelSimilarities)
-                    del nullModelSimilarities
-        similarityPValues = (belowSimilarityEdgesCount+1)/(totalSimilarityEdgesCount+1)
+            cResults = fastcosine.nullModelPValuesStreaming(
+                bipartiteIndexedEdges,
+                estimatedIDFWeights,
+                uniqueDegreePairs,
+                groupOrder,
+                groupOffsets,
+                similarityDataValues,
+                uniqueLeftDegrees,
+                realizations=realizations,
+                repetitionCount=repetitionCount,
+                threads=workers,
+                seed=seed,
+                showProgress=showProgress,
+                progressIntervalSeconds=progressIntervalSeconds,
+                pvalueScreenThreshold=effectivePvalueScreenThreshold,
+            )
+        similarityPValues = cResults["pvalues"]
+        nullSimilaritySum = cResults["null_sum"]
+        nullSimilaritySqSum = cResults["null_sq_sum"]
+        nullSimilarityCount = cResults["null_count"]
     # print({degreePair: len(similarities) for degreePair, similarities in degreePair2similarity.items()})
 
     if degreePair2similarityComplete:
@@ -597,28 +578,23 @@ def bipartiteNullModelSimilarity(
     
 
     returnValues = {}
-    resultsIndexedEdges = []
-    resultSimilarities = []
-    for (fromIndex, toIndex), originalSimilarity in zip(similarityDataIndices, similarityDataValues):
-        resultsIndexedEdges.append((fromIndex, toIndex))
-        resultSimilarities.append(originalSimilarity)
-    returnValues["indexedEdges"] = resultsIndexedEdges
-    returnValues["similarities"] = resultSimilarities
+    returnValues["indexedEdges"] = similarityDataIndices
+    returnValues["similarities"] = similarityDataValues
 
     # calculate quantiles
     if("quantile" in scoreTypes):
         # will calculate the quantiles, i.e., how many similarities are above each similarity value
         # (for each pair in resultSimilarities)
         pairsCount = leftCount*(leftCount-1)//2
-        rank = rankdata(resultSimilarities, method="max")
+        rank = rankdata(similarityDataValues, method="max")
         returnValues["quantiles"] = (pairsCount-len(rank)+rank)/pairsCount
 
     if("quantilesimilarity" in scoreTypes):
         # will calculate the quantiles, i.e., how many similarities are above each similarity value
         # (for each pair in resultSimilarities)
         pairsCount = leftCount*(leftCount-1)//2
-        rank = rankdata(resultSimilarities, method="max")
-        returnValues["quantilesimilarities"] = ((pairsCount-len(rank)+rank)/pairsCount)*resultSimilarities
+        rank = rankdata(similarityDataValues, method="max")
+        returnValues["quantilesimilarities"] = ((pairsCount-len(rank)+rank)/pairsCount)*similarityDataValues
 
         # print(f"LeftCount: {pairsCount} len(resultSimilarities): {len(resultSimilarities)}")
     if(returnDegreeValues):

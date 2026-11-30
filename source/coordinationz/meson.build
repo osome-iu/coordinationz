@@ -5,14 +5,8 @@ py_sources = files(
     'nullmodel.py',
     'network.py',
     'config.py',
-    'experiment_utilities.py',
     'preprocess_utilities.py',
     'indicator_utilities.py',
-    'cohashtag_helper.py',
-    'visualization.py',
-    'textsimilarity_helper.py',
-    'usc_text_similarity.py',
-    'communities.py',
 )
 
 
