@@ -11,7 +11,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset")
     parser.add_argument("-c", "--config", default="config_paper.toml")
-    parser.add_argument("--input", type=Path, help="Anonymized benchmark CSV or Parquet file")
+    parser.add_argument("--input", type=Path, nargs="+",
+                        help="Anonymized CSV or Parquet files from one benchmark campaign")
     args = parser.parse_args()
     paths = load_config(args.config)["paths"]
     destination = Path(paths["PREPROCESSED_DATASETS"]) / f"{args.dataset}.csv"

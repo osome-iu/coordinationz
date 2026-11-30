@@ -1,7 +1,7 @@
 project(
     'coordinationz',
     'c',
-    version: '0.3.0',
+    version: '0.3.1',
     license: 'MIT',
     default_options: ['c_std=c11', 'optimization=3', 'warning_level=3'],
 )
@@ -12,7 +12,7 @@ if host_system == 'darwin'
 elif host_system == 'windows'
     add_project_arguments('-DWIN32', '-D__WIN32__', language: 'c')
 else
-    add_project_arguments('-DLinux', '-D_GNU_SOURCE=1', '-DCV_USE_OPENMP=1', language: 'c')
+    add_project_arguments('-DLinux', '-D_GNU_SOURCE=1', language: 'c')
 endif
 
 subdir('source')

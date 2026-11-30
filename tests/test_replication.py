@@ -25,6 +25,8 @@ def test_conditional_tail_and_threads():
     }
     one = fastcosine.nullModelPValuesStreaming(**arguments, threads=1)
     four = fastcosine.nullModelPValuesStreaming(**arguments, threads=4)
+    assert one["workers_used"] == 1
+    assert four["workers_used"] == 4
     np.testing.assert_array_equal(one["null_count"], [1000, 1000])
     np.testing.assert_array_equal(one["pvalues"], four["pvalues"])
     assert one["pvalues"][0] == 1.0
@@ -32,12 +34,13 @@ def test_conditional_tail_and_threads():
 
 
 def test_public_api():
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.3.1"
     occurrences = [("a", "x"), ("a", "y"), ("b", "x"), ("b", "y"), ("c", "z")]
     output = bipartiteNullModelSimilarity(
         occurrences, backend="c_streaming", idf="smoothlog", workers=1,
         realizations=30, IDFWeightsRealizations=5, showProgress=False, seed=11,
     )
+    assert output["workers_used"] == 1
     assert len(output["indexedEdges"]) == 1
     np.testing.assert_allclose(output["similarities"], [1.0])
     assert 1 / 31 <= output["pvalues"][0] <= 1
@@ -52,33 +55,32 @@ def test_indicator_and_aggregation_commands(tmp_path):
     with (tmp_path / "config.toml").open("w") as handle:
         toml.dump(config, handle)
     pd.DataFrame({
-        "user_id": ["01", "01", "02", "02", "03"],
-        "category": ["io", "io", "control", "control", "control"],
-        "tweet_type": ["tweet", "retweet", "tweet", "retweet", "tweet"],
-        "linked_tweet": ["", "post", "", "post", ""],
+        "postid": ["1", "2", "3", "4", "5"],
+        "accountid": ["01", "01", "02", "02", "03"],
+        "post_text": ["one", "repost", "two", "repost", "three"],
+        "is_control": [False, False, True, True, True],
+        "is_repost": [False, True, False, True, False],
+        "in_reply_to_postid": [None] * 5,
+        "reposted_postid": [None, "1", None, "1", None],
         "urls": ["[]"] * 5,
         "hashtags": ["['alpha', 'beta']", "[]", "['alpha', 'beta']", "[]", "[]"],
-        "mentioned_users": ["[]"] * 5,
-    }).to_csv(tmp_path / "data/example.csv", index=False)
-    subprocess.run([sys.executable, str(ROOT / "pipeline/indicators.py"), "example", "-c", "config.toml"],
-                   cwd=tmp_path, check=True)
+        "account_mentions": ["[]"] * 5,
+    }).to_csv(tmp_path / "campaign.csv.gz", index=False)
+    subprocess.run([
+        sys.executable, str(ROOT / "reproduction/run_campaign.py"), "example",
+        "--input", "campaign.csv.gz", "-c", "config.toml", "--save-occurrences",
+    ], cwd=tmp_path, check=True)
     for indicator in ("coretweet", "cohashtag"):
-        graph = xn.load(tmp_path / f"Outputs/Networks/example_paper_{indicator}.xnet")
+        graph = xn.load(tmp_path / f"Outputs/Networks/example_paper_nocoword_{indicator}.xnet")
         assert set(graph.vs["Label"]) == {"01", "02"}
         assert graph.ecount() == 1
         assert graph.es["pvalue"][0] > 0
 
-    empty = xn.load(tmp_path / "Outputs/Networks/example_paper_courl.xnet")
+    assert (tmp_path / "Outputs/Networks/example_paper_nocoword_cohashtag_filtered_bipartite_edges.pkl").is_file()
+    empty = xn.load(tmp_path / "Outputs/Networks/example_paper_nocoword_courl.xnet")
     assert empty.vcount() == empty.ecount() == 0
     assert empty.vs["Label"] == []
 
-    subprocess.run([
-        sys.executable, str(ROOT / "pipeline/aggregate_indicator_variants.py"),
-        "--input-template", "Outputs/Networks/example_paper_{indicator}.xnet",
-        "--indicators", "coretweet", "cohashtag", "courl",
-        "--nodes-csv", "Outputs/Tables/example_paper_filter_survivor_nodes.csv",
-        "--name", "example_nocoword",
-    ], cwd=tmp_path, check=True)
     summary = pd.read_csv(tmp_path / "Outputs/Tables/example_nocoword_aggregation_variant_auc_summary.csv")
     assert len(summary) == 27
     nodes = pd.read_csv(tmp_path / "Outputs/Tables/example_nocoword_pvalue_ePRODUCT_nPRODUCT_nodes.csv",
@@ -96,9 +98,11 @@ def test_anonymized_benchmark_preprocessing(tmp_path):
         "reposted_postid": [None, "01", None], "hashtags": ["['one', 'two']", "[]", "[]"],
         "urls": ["['hash']", "[]", None], "account_mentions": ["[]", None, "001"],
     })
-    source = tmp_path / "anonymized.csv.gz"
-    posts.to_csv(source, index=False)
-    preprocessBenchmarkData(source, tmp_path / "sample.csv")
+    first = tmp_path / "anonymized-first.csv.gz"
+    second = tmp_path / "anonymized-second.csv.gz"
+    posts.iloc[:2].to_csv(first, index=False)
+    posts.iloc[2:].to_csv(second, index=False)
+    preprocessBenchmarkData([first, second], tmp_path / "sample.csv")
     normalized = loadPreprocessedData(
         "sample", config={"paths": {"PREPROCESSED_DATASETS": tmp_path}}
     )

@@ -272,10 +272,8 @@ def bipartiteNullModelSimilarity(
         The batch size to use for the parallel processing
         defaults to 100
     workers: int
-        The number of workers to use for the null model processing.
-        if -1, it will use the number of CPUs.
-        if 0 or 1, it will run without multiprocessing.
-        if >1, it will use multiprocessing with that many workers.
+        Number of native OpenMP threads to request. Use -1 to request the CPU
+        count or 1 for a serial run. The OpenMP runtime may limit the team size.
         defaults to -1
     normalizeRealizationsPerDegreePair: bool
         If True, normalizes null sampling so each degree pair gets exactly
@@ -298,6 +296,7 @@ def bipartiteNullModelSimilarity(
     --------
     returnValue: dict
         A dictionary containing the indexed edges, the similarities, the pvalues and the labels of the nodes.
+        Streaming runs also report their actual OpenMP team size as `workers_used`.
         If returnDegreeSimilarities is True, then the dictionary will also
         contain the degree similarities.
         If returnDegreeValues is True, then the dictionary will also contain
@@ -450,6 +449,7 @@ def bipartiteNullModelSimilarity(
     degreePair2similarityComplete = {}
 
     
+    cResults = {}
     similarityPValues = np.zeros(similarityDataValues.shape[0], dtype=int)
     nullSimilaritySum = np.zeros(similarityDataValues.shape[0], dtype=np.float64)
     nullSimilaritySqSum = np.zeros(similarityDataValues.shape[0], dtype=np.float64)
@@ -580,6 +580,8 @@ def bipartiteNullModelSimilarity(
     returnValues = {}
     returnValues["indexedEdges"] = similarityDataIndices
     returnValues["similarities"] = similarityDataValues
+    if "workers_used" in cResults:
+        returnValues["workers_used"] = cResults["workers_used"]
 
     # calculate quantiles
     if("quantile" in scoreTypes):

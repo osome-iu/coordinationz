@@ -3,7 +3,7 @@ name: Test and publish CoordinationZ
 on:
   pull_request:
   push:
-    branches: [main, 'codex/paper-replication']
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -43,6 +43,7 @@ jobs:
       CIBW_ARCHS: ${{ matrix.arch }}
       CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
       CIBW_TEST_REQUIRES: pytest
+      CIBW_ENVIRONMENT: OMP_DYNAMIC=FALSE OMP_THREAD_LIMIT=4
       CIBW_TEST_COMMAND: python -m pytest -q "{project}/tests"
     steps:
       - uses: actions/checkout@v6
@@ -50,7 +51,42 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install cibuildwheel==3.3.1
+      - name: Build macOS OpenMP runtime
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.arch == 'arm64' && '11.0' || '10.13' }}
+        run: |
+          bash .github/scripts/build-macos-openmp.sh
+          echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET" >> "$GITHUB_ENV"
+      - name: Locate redistributable OpenMP DLL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $root = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dll = Get-ChildItem (Join-Path $root 'VC/Redist/MSVC') -Filter vcomp140.dll -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC[^\\]+\.OpenMP\\' } |
+            Select-Object -First 1
+          if (-not $dll) { throw "Could not find the x64 Visual C++ OpenMP redistributable" }
+          $dll.DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          python -m pip install delvewheel
+          'CIBW_REPAIR_WHEEL_COMMAND_WINDOWS=delvewheel repair --include vcomp140.dll -w "{dest_dir}" "{wheel}"' |
+            Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - run: python -m cibuildwheel --output-dir dist
+      - name: Check that repaired wheels include their OpenMP runtime
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import sys
+
+          runtime = {"darwin": "libomp", "win32": "vcomp140", "linux": "libgomp"}[sys.platform]
+          for wheel in Path("dist").glob("*.whl"):
+              with ZipFile(wheel) as archive:
+                  assert any(Path(name).name.startswith(runtime) for name in archive.namelist()), wheel
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.runner }}
