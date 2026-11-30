@@ -30,6 +30,7 @@ result = bipartiteNullModelSimilarity(
     seed=9999,
     showProgress=False,
 )
+print("Sampler workers:", result["workers_used"])
 for (i, j), similarity, p in zip(
     result["indexedEdges"], result["similarities"], result["pvalues"]
 ):
@@ -47,4 +48,4 @@ python -m pip install '.[figures]'
 python reproduction/figures/make_all.py
 ```
 
-This writes vector PDFs and SVGs to `reproduction/rendered/` using the bundled aggregate figure inputs. See the [replication guide](docs/replication.md) for the figure index, raw benchmark workflow, optional co-word analysis, and verification commands. The historical INCAS and community workflows are available in the [0.2.2 source](https://github.com/osome-iu/coordinationz/tree/v0.2.2). See [release instructions](docs/releasing.md) for PyPI publishing.
+This writes vector PDFs and SVGs to `reproduction/rendered/` using the bundled aggregate figure inputs. Use the replication guide to go from the Seçkin–Pote Zenodo campaign exports to the normalized inputs, rankings, and figures. [Replication guide](docs/replication.md) The historical INCAS and community workflows are available in the [0.2.2 source](https://github.com/osome-iu/coordinationz/tree/v0.2.2). See [release instructions](docs/releasing.md) for PyPI publishing.

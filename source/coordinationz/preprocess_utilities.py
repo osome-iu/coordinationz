@@ -3,6 +3,7 @@
 import ast
 import csv
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import pandas as pd
 
@@ -172,46 +173,88 @@ def preprocessIOData(dataName,dataPath, preprocessedFilePath, flavors=("io", "co
                 quoting=csv.QUOTE_NONNUMERIC)
 
 
+BENCHMARK_COLUMNS = (
+    "postid", "accountid", "post_text", "is_repost", "is_control",
+    "in_reply_to_postid", "reposted_postid", "hashtags", "urls", "account_mentions",
+)
+
+
 def _benchmark_list(value):
     if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return []
         return ast.literal_eval(value) if value.startswith("[") else [value]
     return [] if value is None or value is pd.NA or isinstance(value, float) else list(value)
 
 
-def preprocessBenchmarkData(input_path, destination):
-    """Normalize a campaign export from the anonymized benchmark deposit."""
-    input_path = Path(input_path)
-    if input_path.suffix == ".parquet":
-        posts = pd.read_parquet(input_path)
-    else:
-        posts = pd.read_csv(input_path, dtype="string")
-    required = {"postid", "accountid", "post_text", "is_repost", "is_control",
-                "in_reply_to_postid", "reposted_postid", "hashtags", "urls", "account_mentions"}
-    missing = required.difference(posts.columns)
-    if missing:
-        raise ValueError(f"Missing benchmark columns: {', '.join(sorted(missing))}")
+def _benchmark_batches(path):
+    if path.suffix.lower() == ".parquet":
+        from pyarrow.parquet import ParquetFile
 
+        with ParquetFile(path) as source:
+            missing = set(BENCHMARK_COLUMNS).difference(source.schema_arrow.names)
+            if missing:
+                raise ValueError(f"{path}: missing benchmark columns {', '.join(sorted(missing))}")
+            for batch in source.iter_batches(batch_size=250_000, columns=list(BENCHMARK_COLUMNS)):
+                yield batch.to_pandas()
+    else:
+        with pd.read_csv(path, dtype="string", usecols=list(BENCHMARK_COLUMNS),
+                         keep_default_na=False, na_values=[""], chunksize=250_000) as source:
+            yield from source
+
+
+def _normalize_benchmark_batch(posts):
     output = posts[["postid", "accountid", "post_text", "hashtags", "urls", "account_mentions"]].rename(
         columns={"postid": "tweet_id", "accountid": "user_id",
                  "post_text": "text", "account_mentions": "mentioned_users"}
     )
+    for column in ("tweet_id", "user_id"):
+        output[column] = output[column].astype("string")
+        if output[column].isna().any():
+            raise ValueError(f"Missing benchmark identifier in {column}")
     for column in ("hashtags", "urls", "mentioned_users"):
         output[column] = output[column].map(lambda value: repr(_benchmark_list(value)))
 
     flags = {}
     for column in ("is_repost", "is_control"):
-        values = posts[column].astype("string").str.lower().map(
+        values = posts[column].astype("string").str.strip().str.lower().map(
             {"true": True, "false": False, "1": True, "0": False}
         )
         if values.isna().any():
             raise ValueError(f"Expected boolean values in {column}")
         flags[column] = values.astype(bool)
 
-    replies = posts["in_reply_to_postid"].astype("string")
-    reposts = posts["reposted_postid"].astype("string")
+    replies = posts["in_reply_to_postid"].astype("string").replace("", pd.NA)
+    reposts = posts["reposted_postid"].astype("string").replace("", pd.NA)
     output["tweet_type"] = "tweet"
     output.loc[flags["is_repost"], "tweet_type"] = "retweet"
     output.loc[replies.notna(), "tweet_type"] = "reply"
     output["linked_tweet"] = replies.combine_first(reposts)
     output["category"] = flags["is_control"].map({True: "control", False: "io"})
-    output.to_csv(destination, index=False, escapechar="\\", quoting=csv.QUOTE_NONNUMERIC)
+    return output
+
+
+def preprocessBenchmarkData(input_path, destination):
+    """Normalize one campaign export, optionally split across multiple files."""
+    inputs = [input_path] if isinstance(input_path, (str, Path)) else input_path
+    destination = Path(destination)
+
+    with NamedTemporaryFile(mode="w", dir=destination.parent, delete=False,
+                            encoding="utf-8", newline="") as handle:
+        temporary = Path(handle.name)
+        wrote_header = False
+        try:
+            for path in map(Path, inputs):
+                for posts in _benchmark_batches(path):
+                    normalized = _normalize_benchmark_batch(posts)
+                    normalized.to_csv(handle, header=not wrote_header, index=False,
+                                      escapechar="\\", quoting=csv.QUOTE_NONNUMERIC)
+                    wrote_header = True
+            if not wrote_header:
+                raise ValueError("The campaign files contain no data")
+            handle.close()
+            temporary.replace(destination)
+        finally:
+            handle.close()
+            temporary.unlink(missing_ok=True)

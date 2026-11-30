@@ -41,6 +41,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+benchmark = ["pyarrow"]
 figures = ["matplotlib>=3.8"]
 coword = ["nltk", "spacy>=3.7"]
 test = ["pytest"]

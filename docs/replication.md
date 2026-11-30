@@ -18,7 +18,31 @@ Install `.[figures]` and run `python reproduction/figures/make_all.py` from the 
 
 The scripts live in `reproduction/figures/`. The inputs in `reproduction/inputs/` are small aggregate summaries, with no account identifiers. They reproduce the values and plot structure of the supplied eight-figure revision. The snapshots derive from the saved June 2026 100,000-realization runs and the October evaluation. Request the original data through [Labeled Datasets for Research on Information Operations](https://doi.org/10.5281/zenodo.14141549).
 
-## From benchmark inputs to rankings
+## From the Seçkin–Pote dataset to the figures
+
+Request the campaign files through the paper's Zenodo deposit, then keep the downloads outside the repository. The campaign table there has links for each release, including both Cuba parts. The stem for each of the nine campaigns in the CoordinationZ analysis is in the benchmark mapping. [Dataset paper](https://arxiv.org/abs/2411.10609) · [Zenodo deposit and campaign links](https://zenodo.org/records/14189193) · [Benchmark mapping](../reproduction/inputs/benchmark_mapping.csv)
+
+After copying `config_paper.toml` to `config.local.toml` and updating its paths, run one command per campaign. Replace the example paths with the files obtained from Zenodo.
+
+```bash
+python reproduction/run_campaign.py cuba_082020_tweets -c config.local.toml \
+  --input /path/to/cuba-part1.csv.gz /path/to/cuba-part2.csv.gz \
+  --include-coword --save-occurrences
+```
+
+For CSV you can pass plain, gzip-compressed, or single-file ZIP inputs. Parquet requires `python -m pip install '.[benchmark]'`. List files for the same campaign in source order. Omit `--include-coword` if you only need the main three-indicator rankings. Install the optional co-word resources described below before using that flag. Only Cuba needs `--save-occurrences` for Figure 4.
+
+Once the rankings are available, generate the figure inputs and redraw:
+
+```bash
+python reproduction/evaluate_null_aggregations.py
+python reproduction/prepare_figure_data.py --prefix cuba_082020_tweets_paper_nocoword
+COORDINATIONZ_FIGURE_INPUTS=reproduction/results python reproduction/figures/make_all.py
+```
+
+The evaluation command expects both configurations and the standard data and output paths. The benchmark schema makes ID and label fields available, including `accountid`, `postid`, and `is_control`. The adapter preserves IDs as strings, turns reposts and replies into the indicator pipeline's event types, and parses lists of hashtags and hashed URLs. The deposit schema does not distinguish quotes. These exported fields can yield different results from the authors' original inputs.
+
+## Run individual stages
 
 1. Copy `config_paper.toml` to `config.local.toml` and set its paths. The original benchmark loader expects trusted gzip-compressed Pandas pickle files at `IO_DATASETS/{io,control}/DATASET_{io,control}.pkl.gz` or `IO_DATASETS/{io,control}/DATASET.pkl.gz`. The file stems used in the saved analysis are mapped to benchmark names in [benchmark_mapping.csv](../reproduction/inputs/benchmark_mapping.csv). If you already have a normalized CSV, put it in `PREPROCESSED_DATASETS`. Its columns include `user_id`, `tweet_type`, `linked_tweet`, `urls`, `hashtags`, `mentioned_users`, and optionally `category` and `text`. Keep IDs as strings and encode lists as Python or JSON string lists.
 2. Normalize the benchmark and generate the three indicator networks:
@@ -28,7 +52,7 @@ The scripts live in `reproduction/figures/`. The inputs in `reproduction/inputs/
    python pipeline/indicators.py DATASET -c config.local.toml -s paper_nocoword
    ```
 
-   For an anonymized campaign CSV from the benchmark deposit, use `python pipeline/preprocess/preprocessIO.py DATASET --input CAMPAIGN.csv.gz -c config.local.toml`. For Parquet, install `pyarrow` and pass the corresponding file. This adapter uses the fields available in the deposit. In particular, the published schema does not identify quotes separately.
+   For an anonymized campaign CSV from the benchmark deposit, use `python pipeline/preprocess/preprocessIO.py DATASET --input CAMPAIGN.csv.gz -c config.local.toml`. For Parquet, install `.[benchmark]` and pass the corresponding file. This adapter uses the fields available in the deposit. In particular, the published schema does not identify quotes separately.
 
    The activity threshold is ten per account. Co-retweet counts retweets, co-URL counts posts with URLs, and co-hashtag counts posts with at least two hashtags. Co-hashtag and co-URL remove retweets before constructing edges. The bipartite filters retain items with at least ten distinct accounts, then accounts with at least ten remaining distinct items, in one pass.
 3. Aggregate the saved networks. Use the configured network and table paths if they differ from the defaults:

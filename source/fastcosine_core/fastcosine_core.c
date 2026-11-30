@@ -952,27 +952,29 @@ static PyObject *estimate_idf_weights_shuffled(PyObject *self, PyObject *args, P
 			shuffledRights[j] = tmp;
 		}
 
+		npy_int64 edgeIndex;
 #ifdef CV_USE_OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-		for (npy_int64 i = 0; i < edgeCount; i++) {
+		for (edgeIndex = 0; edgeIndex < edgeCount; edgeIndex++) {
 			int inserted = idf_pair_set_insert_if_new_atomic(
-				pairTable, idfTableCapacity, stamp, edges[2 * i], shuffledRights[i]);
+				pairTable, idfTableCapacity, stamp, edges[2 * edgeIndex], shuffledRights[edgeIndex]);
 			if (inserted) {
 #ifdef CV_USE_OPENMP
 #pragma omp atomic
 #endif
-				rightCounts[shuffledRights[i]]++;
+				rightCounts[shuffledRights[edgeIndex]]++;
 			}
 		}
 		if (errorCode) {
 			break;
 		}
 
+		npy_int64 right;
 #ifdef CV_USE_OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-		for (npy_int64 right = 0; right < rightCount; right++) {
+		for (right = 0; right < rightCount; right++) {
 			double count = (double)rightCounts[right];
 			if (strcmp(idf, "linear") == 0) {
 				rightWeights[right] = (double)leftCount / count;
@@ -988,8 +990,8 @@ static PyObject *estimate_idf_weights_shuffled(PyObject *self, PyObject *args, P
 #ifdef CV_USE_OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-		for (npy_int64 i = 0; i < edgeCount; i++) {
-			avgWeights[i] += rightWeights[edges[2 * i + 1]];
+		for (edgeIndex = 0; edgeIndex < edgeCount; edgeIndex++) {
+			avgWeights[edgeIndex] += rightWeights[edges[2 * edgeIndex + 1]];
 		}
 
 		completed = realizationIndex + 1;
@@ -1017,10 +1019,11 @@ static PyObject *estimate_idf_weights_shuffled(PyObject *self, PyObject *args, P
 	}
 
 	if (!errorCode) {
+		npy_int64 i;
 #ifdef CV_USE_OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-		for (npy_int64 i = 0; i < edgeCount; i++) {
+		for (i = 0; i < edgeCount; i++) {
 			avgWeights[i] /= (double)realizationsArg;
 		}
 	}
@@ -1990,10 +1993,11 @@ static PyObject *null_model_pvalues_streaming(PyObject *self, PyObject *args, Py
 			break;
 		}
 
+		npy_int64 nodeIndex;
 #ifdef CV_USE_OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
-		for (npy_int64 nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++) {
+		for (nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++) {
 			if (realizationIndex == 0 && nodeIndex == 0) {
 #ifdef CV_USE_OPENMP
 				workersUsed = omp_get_num_threads();
@@ -2019,10 +2023,11 @@ static PyObject *null_model_pvalues_streaming(PyObject *self, PyObject *args, Py
 			nodeNorms[nodeIndex] = norm;
 		}
 
+		npy_int64 groupIndex;
 #ifdef CV_USE_OPENMP
 #pragma omp parallel for schedule(guided, 256)
 #endif
-		for (npy_int64 groupIndex = 0; groupIndex < groupCount; groupIndex++) {
+		for (groupIndex = 0; groupIndex < groupCount; groupIndex++) {
 			if (errorOccurred || !groupActive[groupIndex]) {
 				continue;
 			}
@@ -2390,12 +2395,13 @@ static PyObject *null_model_pvalues(PyObject *self, PyObject *args, PyObject *kw
 		Py_DECREF(callbackResult);
 	}
 
+	npy_int64 scheduleIndex;
 	Py_BEGIN_ALLOW_THREADS
 #ifdef CV_USE_OPENMP
 	omp_set_num_threads((int)threadsArg);
 #pragma omp parallel for schedule(dynamic)
 #endif
-	for (npy_int64 scheduleIndex = 0; scheduleIndex < groupCount; scheduleIndex++) {
+	for (scheduleIndex = 0; scheduleIndex < groupCount; scheduleIndex++) {
 		if (parallel_load_u32(&errorOccurred)) {
 			continue;
 		}
