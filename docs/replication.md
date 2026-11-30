@@ -44,7 +44,7 @@ The evaluation command expects both configurations and the standard data and out
 
 ## Run individual stages
 
-1. Copy `config_paper.toml` to `config.local.toml` and set its paths. The original benchmark loader expects trusted gzip-compressed Pandas pickle files at `IO_DATASETS/{io,control}/DATASET_{io,control}.pkl.gz` or `IO_DATASETS/{io,control}/DATASET.pkl.gz`. The file stems used in the saved analysis are mapped to benchmark names in [benchmark_mapping.csv](../reproduction/inputs/benchmark_mapping.csv). If you already have a normalized CSV, put it in `PREPROCESSED_DATASETS`. Its columns include `user_id`, `tweet_type`, `linked_tweet`, `urls`, `hashtags`, `mentioned_users`, and optionally `category` and `text`. Keep IDs as strings and encode lists as Python or JSON string lists.
+1. Copy `config_paper.toml` to `config.local.toml` and set its paths. The original benchmark loader expects trusted gzip-compressed Pandas pickle files at `IO_DATASETS/{io,control}/DATASET_{io,control}.pkl.gz` or `IO_DATASETS/{io,control}/DATASET.pkl.gz`. In these files, the loader accepts either `mentions` or `user_mentions` and either `created_at` or `tweet_time`. It normalizes available timestamps to UTC. The file stems used in the saved analysis are mapped to benchmark names in [benchmark_mapping.csv](../reproduction/inputs/benchmark_mapping.csv). If you already have a normalized CSV, put it in `PREPROCESSED_DATASETS`. Its columns include `user_id`, `tweet_type`, `linked_tweet`, `urls`, `hashtags`, `mentioned_users`, and optionally `category` and `text`. Keep IDs as strings and encode lists as Python or JSON string lists.
 2. Normalize the benchmark and generate the three indicator networks:
 
    ```bash

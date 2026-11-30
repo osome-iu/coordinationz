@@ -47,6 +47,14 @@ def loadPreprocessedData(dataName,config=config,**kwargs):
     return df
 
 
+def _prefer_available(primary, fallback):
+    if primary is None:
+        return fallback
+    if fallback is None:
+        return primary
+    return primary.combine_first(fallback)
+
+
 def preprocessIOData(dataName,dataPath, preprocessedFilePath, flavors=("io", "control"), keepAllColumns=False):
     
     print("Reading Data...")
@@ -91,14 +99,18 @@ def preprocessIOData(dataName,dataPath, preprocessedFilePath, flavors=("io", "co
     }
 
 
-    # merge mentions and user_mentions
-    df["data_mentions"] = df["data_mentions"].combine_first(df["data_user_mentions"])
-    # created_at data format: Fri Jul 31 23:56:25 +0000 2020
-    df["data_created_at"] = pd.to_datetime(df["data_created_at"], format='%a %b %d %H:%M:%S %z %Y')
-    # same for data_tweet_time but that format: 2014-07-17 00:36
-    df["data_tweet_time"] = pd.to_datetime(df["data_tweet_time"], format='%Y-%m-%d %H:%M')
-    # merge the data_creation_date and data_tweet_time
-    df["data_created_at"] = df["data_created_at"].combine_first(df["data_tweet_time"])
+    mentions = df.get("data_mentions")
+    user_mentions = df.get("data_user_mentions")
+    df["data_mentions"] = _prefer_available(mentions, user_mentions)
+
+    # Normalize both historical timestamp formats before combining them.
+    created_at = df.get("data_created_at")
+    tweet_time = df.get("data_tweet_time")
+    if created_at is not None:
+        created_at = pd.to_datetime(created_at, format="mixed", utc=True)
+    if tweet_time is not None:
+        tweet_time = pd.to_datetime(tweet_time, format="mixed", utc=True)
+    df["data_created_at"] = _prefer_available(created_at, tweet_time)
 
     # normalize hashtags (string mixed with lists)
     # use evaluate literal if it is a string
@@ -156,9 +168,8 @@ def preprocessIOData(dataName,dataPath, preprocessedFilePath, flavors=("io", "co
             "data_retweet_userid",
             "data_tweet_time",
             "data_is_retweet",
-            "data_tweet_time",
-            "data_user_mentions"
-        ])
+            "data_user_mentions",
+        ], errors="ignore")
     else:
         print(f"Removing columns not needed for analysis...")
         # drop all columns starting with data_
