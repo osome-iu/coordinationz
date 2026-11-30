@@ -1,16 +1,17 @@
 
 import numpy as np
 from tqdm.auto import tqdm
+import warnings
+import pandas as pd
 
 def dummyTQDM(*args, **kwargs):
     return args[0]
 
 def createNetworkFromNullModelOutput(nullModelOutput,
+                                     currentNodes = set(),
                                      similarityThreshold = 0.0,
-                                     zscoreThreshold = 0.0,
                                      pvalueThreshold = 1.0,
                                      quantileThreshold = 0.0,
-                                     useZscoreWeights = False,
                                      usePValueWeights = False,
                                      useQuantileWeights = False,
                                      showProgress = True):
@@ -23,8 +24,6 @@ def createNetworkFromNullModelOutput(nullModelOutput,
         The null model output dictionary
     similarityThreshold: float
         The similarity threshold to use for the network
-    zscoreThreshold: float
-        The zscore threshold to use for the network
     pvalueThreshold: float
         The pvalue threshold to use for the network
     showProgress: bool
@@ -59,12 +58,9 @@ def createNetworkFromNullModelOutput(nullModelOutput,
         progressbar.set_description("Setting edge attributes")
     
     edgeAttributes = {}
-    edgeAttributes["weight"] = np.array(nullModelOutput["similarities"])
-
-    if("zscore" in nullModelOutput and useZscoreWeights):
-        edgeAttributes["weight"] = np.array(nullModelOutput["zscores"])
-        # filter nans and set infs to 10
-        edgeAttributes["weight"] = np.nan_to_num(edgeAttributes["weight"], nan=0.0, posinf=10.0, neginf=-10.0)
+    similarities = np.array(nullModelOutput["similarities"])
+    edgeAttributes["weight"] = similarities
+    edgeAttributes["similarity"] = similarities
     
     if("pvalues" in nullModelOutput and usePValueWeights):
         edgeAttributes["weight"] = 1.0-np.array(nullModelOutput["pvalues"])
@@ -72,15 +68,15 @@ def createNetworkFromNullModelOutput(nullModelOutput,
 
     if("quantiles" in nullModelOutput and useQuantileWeights):
         edgeAttributes["weight"] = np.array(nullModelOutput["quantiles"])
-        edgeAttributes["weight"] = np.nan_to_num(edgeAttributes["quantiles"], nan=0.0, posinf=1.0, neginf=0.0)
+        edgeAttributes["weight"] = np.nan_to_num(edgeAttributes["weight"], nan=0.0, posinf=1.0, neginf=0.0)
 
 
-    if("zscores" in nullModelOutput):
-        edgeAttributes["zscore"] = np.array(nullModelOutput["zscores"])
     if("pvalues" in nullModelOutput):
         edgeAttributes["pvalue"] = np.array(nullModelOutput["pvalues"])
     if("quantiles" in nullModelOutput):
         edgeAttributes["quantile"] = np.array(nullModelOutput["quantiles"])
+    if("zscores" in nullModelOutput):
+        edgeAttributes["zscore"] = np.array(nullModelOutput["zscores"])
     if("degrees" in nullModelOutput):
         vertexAttributes["left_degree"] = np.array(nullModelOutput["degrees"])
 
@@ -88,34 +84,33 @@ def createNetworkFromNullModelOutput(nullModelOutput,
         progressbar.update(1)
         progressbar.set_description("Applying similarity filters")
     
-    if(similarityThreshold > 0.0 or zscoreThreshold > 0.0 or pvalueThreshold < 1.0):
+    if(similarityThreshold > 0.0 or pvalueThreshold < 1.0 or quantileThreshold > 0.0):
         edgesMask = np.ones(len(edges), dtype=bool)
         if(similarityThreshold > 0.0):
             edgesMask *= edgeAttributes["weight"] > similarityThreshold
-        if(zscoreThreshold > 0.0 and "zscores" in nullModelOutput):
-            edgesMask *= edgeAttributes["zscore"] > zscoreThreshold
         if(pvalueThreshold < 1.0 and "pvalues" in nullModelOutput):
-            # if quantized, use <=, otherwise use <
-            if(nullModelOutput["pvaluesQuantized"]):
-                edgesMask *= edgeAttributes["pvalue"] <= pvalueThreshold
-            else:
-                edgesMask *= edgeAttributes["pvalue"] < pvalueThreshold
+            edgesMask *= edgeAttributes["pvalue"] < pvalueThreshold
         if(quantileThreshold > 0.0 and "quantiles" in nullModelOutput):
             edgesMask *= edgeAttributes["quantile"] > quantileThreshold
 
         edges = edges[edgesMask, :]
         edgeAttributes["weight"] = edgeAttributes["weight"][edgesMask]
-        if("zscores" in nullModelOutput):
-            edgeAttributes["zscore"] = edgeAttributes["zscore"][edgesMask]
+        edgeAttributes["similarity"] = edgeAttributes["similarity"][edgesMask]
         if("pvalues" in nullModelOutput):
             edgeAttributes["pvalue"] = edgeAttributes["pvalue"][edgesMask]
         if("quantiles" in nullModelOutput):
             edgeAttributes["quantile"] = edgeAttributes["quantile"][edgesMask]
+        if("zscores" in nullModelOutput):
+            edgeAttributes["zscore"] = edgeAttributes["zscore"][edgesMask]
 
     if(showProgress):
         progressbar.update(1)
         progressbar.set_description("Creating network")
 
+    if edges is None or len(edges) == 0:
+        warnings.warn("No edges found in the network... returning empty graph")
+        edges=None
+    
     g = ig.Graph(
         vertexCount,
         edges,
@@ -183,5 +178,49 @@ def thresholdNetwork(g,thresholds):
             mask &= attributeArray > threshold
     gThresholded.delete_edges(np.where(mask == False)[0])
     # remove degree 0 nodes
-    gThresholded.delete_vertices(gThresholded.vs.select(_degree=0))
+    # gThresholded.delete_vertices(gThresholded.vs.select(_degree=0))
     return gThresholded
+
+
+def getNetworkTables(gForTable, currentNodes):
+    # save two tables, one with edges with all edge attributes source, target, ... *all edge attributes*
+    nodesTable = pd.DataFrame(gForTable.vs["Label"], columns=["user_id"])
+    for key in gForTable.vertex_attributes():
+        if(key!="Label"):
+            nodesTable[key] = gForTable.vs[key]
+    # include degree as an attribute
+    nodesTable["degree"] = gForTable.degree()
+    # include strength as an attribute
+    nodesTable["strength"] = gForTable.strength(weights="weight")
+    # add the missing nodes from currentNodes
+    missingNodes = set(currentNodes) - set(nodesTable["user_id"])
+    if(len(missingNodes)>0):
+        missingNodesTable = pd.DataFrame(list(missingNodes), columns=["user_id"])
+        nodesTable = pd.concat([nodesTable,missingNodesTable], ignore_index=True)
+    # fill blanks for degree and strength with zeros
+    nodesTable["degree"] = nodesTable["degree"].fillna(0)
+    nodesTable["strength"] = nodesTable["strength"].fillna(0)
+
+    networkIndex2UserID = gForTable.vs["Label"]
+    userIDEdges = [(networkIndex2UserID[source],networkIndex2UserID[target]) for source,target in gForTable.get_edgelist()]
+    edgesTable = pd.DataFrame(userIDEdges, columns=["source_id","target_id"])
+    for key in gForTable.edge_attributes():
+        edgesTable[key] = gForTable.es[key]
+    return {"nodes":nodesTable,"edges":edgesTable}
+    # save a table with the nodes and their attributes
+
+
+def save_xnet(graph, path):
+    """Save an indicator or ranking graph, including graphs with no edges."""
+    from pathlib import Path
+    import xnetwork as xn
+
+    if not graph.vcount():
+        Path(path).write_text(
+            '#vertices 0\n#edges nonweighted undirected\n#v "Label" s\n#v "category" s\n',
+            encoding="utf-8",
+        )
+        return
+    # xnetwork infers property types from the first edge.
+    omitted = graph.edge_attributes() if not graph.ecount() else []
+    xn.save(graph, path, ignoredEdgeAtts=omitted)

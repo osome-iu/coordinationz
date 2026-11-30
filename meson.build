@@ -1,36 +1,18 @@
-# project('my_python_package', 'c', 'python')
-
-project('coordinationz',
-        'c',
-        default_options : [
-                'c_std=c11',
-                'warning_level=3',
-                # 'b_ndebug=true',
-                'optimization=3'
-                ],
-        version:'0.0.1',
-        license:'MIT',
-        )
-
-cc = meson.get_compiler('c')
-
-# Conditional configurations using built-in options
-extra_options = []
+project(
+    'coordinationz',
+    'c',
+    version: '0.3.1',
+    license: 'MIT',
+    default_options: ['c_std=c11', 'optimization=3', 'warning_level=3'],
+)
 
 host_system = host_machine.system()
-
-# Conditional configurations based on host system
 if host_system == 'darwin'
-        extra_options += ['-DOSX']
-        extra_options += ['-DCV_USE_LIBDISPATCH=1', '-Xpreprocessor', '-fblocks', '-lBlocksRuntime']
+    add_project_arguments('-DOSX', '-DCV_USE_LIBDISPATCH=1', '-fblocks', language: 'c')
 elif host_system == 'windows'
-        extra_options += ['/DWIN32', '/D__WIN32__']
-        extra_options += ['/DCV_USE_OPENMP=1', '/openmp']
+    add_project_arguments('-DWIN32', '-D__WIN32__', language: 'c')
 else
-        extra_options += ['-DLinux', '-D_GNU_SOURCE=1']
-        extra_options += ['-DCV_USE_OPENMP=1', '-fopenmp','-O3']
+    add_project_arguments('-DLinux', '-D_GNU_SOURCE=1', language: 'c')
 endif
 
-# Apply extra compiler options
-add_project_arguments(extra_options, language: 'c')
 subdir('source')

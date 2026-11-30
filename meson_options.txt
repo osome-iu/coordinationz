@@ -1,0 +1,1 @@
+option('openmp_prefix', type: 'string', description: 'Prefix of libomp for Apple Clang')

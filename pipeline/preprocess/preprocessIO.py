@@ -1,64 +1,27 @@
-import pandas as pd
-import os
-from tqdm import tqdm
-import coordinationz as cz
-import json
-from pathlib import Path
-import coordinationz.preprocess_utilities as czpre
-import sys
+"""Normalize trusted IO and control benchmark inputs to a joint CSV."""
+
 import argparse
-import shutil
-import ast
-import csv
+from pathlib import Path
+
+from coordinationz import load_config
+from coordinationz.preprocess_utilities import preprocessBenchmarkData, preprocessIOData
 
 
-if __name__ == "__main__": # Needed for parallel processing
-    dataName = "cuba_082020_tweets"
-
-    dataNameHelp = """Name of the dataset. A file named [control|io]/<dataName>_<control|io>.pkl.gz should be in the IO datasets folder."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("dataname", type=str, default=dataName,
-                        help=dataNameHelp)
-
-    # optional argument config (which should point to a config.toml file with the necessary settings)
-    parser.add_argument("-c","--config", type=str, default=None, help="Path to the config file. Default is config.toml in the current directory.")
-
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset")
+    parser.add_argument("-c", "--config", default="config_paper.toml")
+    parser.add_argument("--input", type=Path, nargs="+",
+                        help="Anonymized CSV or Parquet files from one benchmark campaign")
     args = parser.parse_args()
-    dataName = args.dataname
-
-    configPath = args.config
-    if(configPath is not None):
-        config = cz.load_config(configPath)
+    paths = load_config(args.config)["paths"]
+    destination = Path(paths["PREPROCESSED_DATASETS"]) / f"{args.dataset}.csv"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if args.input:
+        preprocessBenchmarkData(args.input, destination)
     else:
-        config = cz.config
-
-    
-    # create a help/description entry if no arguments are provided
-    if len(sys.argv) == 1:
-        parser.print_help(sys.stderr)
-        sys.exit(1)
-
-    # config = cz.load_config("<path to config>")
-
-    IODataPath = Path(config["paths"]["IO_DATASETS"]).resolve()
-    preprocessedDataPath = Path(config["paths"]["PREPROCESSED_DATASETS"]).resolve()
-    preprocessedDataPath.mkdir(parents=True, exist_ok=True)
-
-    preprocessedFilePath = preprocessedDataPath/f"{dataName}.csv"
-
-    czpre.preprocessIOData(dataName, IODataPath, preprocessedFilePath)
-  
-    print("Loading preprocessed data for testing...")
-    df = czpre.loadPreprocessedData(dataName, config=config)
-
-    report = czpre.generateReport(df)
-
-    # Saving report...
-    reportFilename = preprocessedFilePath.with_name(preprocessedFilePath.stem + '_report.txt')
-    with open(reportFilename, 'w') as f:
-        f.write(report)
-
-    print("Report:")
-    print(report)
+        preprocessIOData(args.dataset, Path(paths["IO_DATASETS"]), destination)
 
 
+if __name__ == "__main__":
+    main()

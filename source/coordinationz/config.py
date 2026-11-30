@@ -1,6 +1,5 @@
 import toml
 from pathlib import Path
-import warnings
 import os
 
 def load_config(configPath = None):
@@ -27,11 +26,7 @@ def load_config(configPath = None):
 
 try:
     config = load_config()
-except FileNotFoundError as e:
-    warnings.warn(str(e))
-    warnings.warn("Tried to find config.toml in this directory, and parent directories.")
-    warnings.warn("Please create a config.toml file with the necessary settings.")
-    warnings.warn("Or manually call coordinationz.load_config('path/to/config.toml') in your code.")
+except FileNotFoundError:
     config = {}
 
 def reload_config():

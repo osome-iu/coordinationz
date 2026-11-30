@@ -1,253 +1,105 @@
-#!/usr/bin/env python
+"""Build per-indicator null-model networks from a normalized dataset."""
 
-from pathlib import Path
-import pandas as pd
-import numpy as np
-from tqdm.auto import tqdm
-import coordinationz as cz
-import xnetwork as xn
-import coordinationz.experiment_utilities as czexp
-import coordinationz.preprocess_utilities as czpre
-import coordinationz.indicator_utilities as czind
-import coordinationz.network as cznet
-import coordinationz.communities as czcom
-import sys
 import argparse
-import shutil
-import json
 import pickle
+from datetime import datetime, timezone
+from pathlib import Path
+
+import igraph as ig
+import pandas as pd
+
+from coordinationz import load_config, network, nullmodel, save_config
+from coordinationz import indicator_utilities as indicators
+from coordinationz.preprocess_utilities import loadPreprocessedData
 
 
-# sampled_twitter_en_tl_global_0908
-# challenge_problem_two_21NOV
-# hamas_israel_challenge_problem_all_20240229
-# TA2_small_eval_set_2024-02-16
-# sampled_20240226
-# 
+OCCURRENCES = {
+    "coretweet": indicators.obtainBipartiteEdgesRetweets,
+    "cohashtag": indicators.obtainBipartiteEdgesHashtags,
+    "courl": indicators.obtainBipartiteEdgesURLs,
+    "coword": indicators.obtainBipartiteEdgesWords,
+}
+PAPER_INDICATORS = ("coretweet", "cohashtag", "courl")
 
-if __name__ == "__main__": # Needed for parallel processing
 
-    dataName = "sampled_20240226"
-    indicators = ["coretweet","cohashtag","courl","coretweetusers"]
-    tweetIDTextCache = {}
-    dataNameHelp = """Name of the dataset. A file named <dataName>.csv should be in the preprocessed datasets folder.
-    if a dataName has a .csv extension, it will copy that file to the preprocessed datasets folder and use it."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("dataname", type=str, default=dataName,
-                        help=dataNameHelp)
-    parser.add_argument("-s","--suffix", type=str, default="", help="Will save the output files with this suffix. Default is timestamp.")
-    parser.add_argument("-i","--indicators", nargs="+", default=["all"], help="List of indicators could be coretweet, cohashtag, courl or all. Default is all three.")
+def indicator_network(data, name, filters, sampler, thresholds, checkpoint=None):
+    filtered = indicators.filterUsersByMinActivities(
+        data, minUserActivities=filters["minUserActivities"], activityType=name
+    )
+    occurrences = indicators.filterNodes(
+        OCCURRENCES[name](filtered),
+        minRightDegree=filters["minItemDegree"],
+        minRightStrength=filters["minItemStrength"],
+        minLeftDegree=filters["minUserDegree"],
+        minLeftStrength=filters["minUserStrength"],
+    )
+    if checkpoint is not None:
+        with checkpoint.open("wb") as handle:
+            pickle.dump(occurrences, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    if occurrences:
+        result = nullmodel.bipartiteNullModelSimilarity(
+            occurrences, returnDegreeValues=True, **sampler
+        )
+        graph = network.createNetworkFromNullModelOutput(result, **thresholds)
+    else:
+        graph = ig.Graph(vertex_attrs={"Label": []}, edge_attrs={
+            "weight": [], "similarity": [], "pvalue": [],
+        })
+    return graph, {account for account, _ in occurrences}
 
-    # optional argument config (which should point to a config.toml file with the necessary settings)
-    parser.add_argument("-c","--config", type=str, default=None, help="Path to the config file. Default is config.toml in the current directory.")
 
+def account_categories(data):
+    labels = data[["user_id", "category"]].drop_duplicates()
+    ambiguous = labels.loc[labels.user_id.duplicated(), "user_id"]
+    categories = labels.set_index("user_id").category.to_dict()
+    categories.update(dict.fromkeys(ambiguous, "ambiguous"))
+    return categories
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", help="Normalized CSV basename without its extension")
+    parser.add_argument("-c", "--config", default="config_paper.toml")
+    parser.add_argument("-s", "--suffix", default="paper")
+    parser.add_argument("-i", "--indicators", nargs="+", choices=OCCURRENCES,
+                        default=PAPER_INDICATORS)
+    parser.add_argument("--save-occurrences", action="store_true",
+                        help="Keep local bipartite occurrence checkpoints for figure data")
     args = parser.parse_args()
-    dataName = args.dataname
-    indicators = args.indicators
-    suffix = args.suffix
+    config = load_config(args.config)
+    paths = {key: Path(value) for key, value in config["paths"].items()}
+    for key in ("NETWORKS", "TABLES", "CONFIGS"):
+        paths[key].mkdir(parents=True, exist_ok=True)
 
-    if("all" in indicators):
-        indicators = ["coretweet","cohashtag","courl","coretweetusers","coword"]
-    
-    configPath = args.config
-    if(configPath is not None):
-        config = cz.load_config(configPath)
-        # print("------")
-        print("Loading config from",configPath,"...")
-        # print("------")
-    else:
-        config = cz.config
-        # print("------")
-        print("Loading config from default location...")
-        # print("------")
+    data = loadPreprocessedData(args.dataset, config=config)
+    categories = account_categories(data) if "category" in data else {}
+    prefix = f"{args.dataset}_{args.suffix}"
+    survivors = set()
 
-    if(dataName.endswith(".csv")):
-        # get base file name
-        source_file = Path(dataName)
-        dataName = source_file.stem
-        destination_file = Path(config["paths"]["PREPROCESSED_DATASETS"]) / f"{dataName}.csv"
-        print("Will copy data to the preprocessed folder.")
-        trial = 1
-        while(destination_file.exists()):
-            if(trial==1):
-                print(f"File {destination_file} already exists.")
-            #  will append a number to the file name
-            dataName = f"{dataName}_{trial}"
-            destination_file = Path(config["paths"]["PREPROCESSED_DATASETS"]) / f"{dataName}.csv"
-            trial+=1
-    
-        print(f"Copying {source_file} to {destination_file}")
-        shutil.copy(source_file, destination_file)
-    
-    # create a help/description entry if no arguments are provided
-    if len(sys.argv) == 1:
-        parser.print_help(sys.stderr)
-        sys.exit(1)
+    for name in args.indicators:
+        print(f"Building {name} for {args.dataset}", flush=True)
+        checkpoint = paths["NETWORKS"] / f"{prefix}_{name}_filtered_bipartite_edges.pkl"
+        graph, accounts = indicator_network(
+            data, name, config["indicator"], config["nullmodel"], config["network"],
+            checkpoint=checkpoint if args.save_occurrences else None,
+        )
+        graph.vs["category"] = [categories.get(account, "None") for account in graph.vs["Label"]]
+        network.save_xnet(graph, paths["NETWORKS"] / f"{prefix}_{name}.xnet")
+        tables = network.getNetworkTables(graph, accounts)
+        for table, frame in tables.items():
+            frame.to_csv(paths["TABLES"] / f"{prefix}_{name}_{table}.csv", index=False)
+        survivors.update(accounts)
 
-    tqdm.pandas()
-    # config = cz.load_config("<path to config>")
-    
-    networksPath = Path(config["paths"]["NETWORKS"]).resolve()
-    networksPath.mkdir(parents=True, exist_ok=True)
-
-    configsPath = Path(config["paths"]["CONFIGS"]).resolve()
-    configsPath.mkdir(parents=True, exist_ok=True)
-
-    figuresPath = Path(config["paths"]["FIGURES"]).resolve()
-    figuresPath.mkdir(parents=True, exist_ok=True)
-
-    tablesPath = Path(config["paths"]["TABLES"]).resolve()
-    tablesPath.mkdir(parents=True, exist_ok=True)
-
-
-    preprocessPath = Path(config["paths"]["PREPROCESSED_DATASETS"])
-    extraPropertiesPath = preprocessPath/f"{dataName}_extraData.pkl"
-    if(extraPropertiesPath.exists()):
-        with open(extraPropertiesPath, "rb") as f:
-            extraProperties = pickle.load(f)
-    else:
-        extraProperties = {}
-    
-    def text_similarity_partial(df):
-        if "textsimilarity" in config["indicator"]:
-            parameters = config["indicator"]["textsimilarity"]
-        else:
-            parameters = {}
-        return czind.obtainBipartiteEdgesTextSimilarity(df, dataName, **parameters)
-
-    # Available indicators
-    bipartiteMethod = {
-        "coretweet": czind.obtainBipartiteEdgesRetweets,
-        "cohashtag": czind.obtainBipartiteEdgesHashtags,
-        "courl": czind.obtainBipartiteEdgesURLs,
-        "coretweetusers": czind.obtainBipartiteEdgesRetweetsUsers,
-        "coword": czind.obtainBipartiteEdgesWords,
-        "textsimilarity": text_similarity_partial
+    pd.DataFrame(
+        [(account, categories.get(account, "None")) for account in sorted(survivors)],
+        columns=["user_id", "category"],
+    ).to_csv(paths["TABLES"] / f"{prefix}_filter_survivor_nodes.csv", index=False)
+    config["run"] = {
+        "dataName": args.dataset, "suffix": args.suffix,
+        "indicators": list(args.indicators), "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    save_config(paths["CONFIGS"] / f"{prefix}.toml", config)
 
-    runParameters = czind.parseParameters(config,indicators)
 
-    print("Loading data...")
-    # # Loads data from the evaluation datasets as pandas dataframes
-    df = czpre.loadPreprocessedData(dataName, config=config)
-
-    # creates a null model output from the bipartite graph
-
-    if(not suffix): 
-        suffix = czind.timestamp()
-
-    allUsers = set()
-    generatedNetworks = {}
-    for networkName in indicators:
-        print(f"Creating the {networkName} network...")
-
-        dfFiltered = czind.filterUsersByMinActivities(df,activityType=networkName, **runParameters["user"][networkName])
-        
-        if(networkName=="usctextsimilarity"):
-            import coordinationz.usc_text_similarity as cztext
-            g = cztext.text_similarity(dfFiltered)
-        else:
-            bipartiteEdges = bipartiteMethod[networkName](dfFiltered)
-            if(len(bipartiteEdges)==0):
-                print(f"\n-------\nWARNING: No {networkName} edges found.\n-------\n")
-                continue
-            
-            bipartiteEdges = czind.filterNodes(bipartiteEdges,**runParameters["filter"][networkName])
-            # (user_ids, items)
-            allUsers.update(set([userid for userid,_ in bipartiteEdges]))
-
-            if(len(bipartiteEdges)==0):
-                print(f"\n-------\nWARNING: No {networkName} edges found after filtering.\n-------\n")
-                continue
-            
-            
-            # bipartiteEdges.to_csv(networksPath/f"{dataName}_{networkName}_bipartiteEdges.csv", index=False)
-            # creates a null model output from the bipartite graph
-            nullModelOutput = cz.nullmodel.bipartiteNullModelSimilarity(
-                bipartiteEdges,
-                returnDegreeSimilarities=False, # will return the similarities of the nodes
-                returnDegreeValues=True, # will return the degrees of the nodes
-                **runParameters["nullmodel"][networkName]
-            )
-            # print(runParameters["nullmodel"][networkName])
-
-            # Create a network from the null model output with a pvalue threshold of 0.05
-            g = cznet.createNetworkFromNullModelOutput(
-                nullModelOutput,
-                **runParameters["network"][networkName]
-            )
-
-        if("category" in dfFiltered.columns):
-            # dictionary
-            user2category = dict(dfFiltered[["user_id","category"]].drop_duplicates().values)
-            g.vs["category"] = [user2category.get(user,"None") for user in g.vs["Label"]]
-
-        g = cznet.removeSingletons(g)
-
-        gThresholded = cznet.thresholdNetwork(g, **runParameters["threshold"][networkName])
-
-        if(extraProperties):
-            for key in extraProperties:
-                gThresholded.vs[key] = [extraProperties[key].get(user,"None") for user in gThresholded.vs["Label"]]
-
-        xn.save(gThresholded, networksPath/f"{dataName}_{suffix}_{networkName}.xnet")
-        generatedNetworks[networkName] = gThresholded
-        
-        if("community" in runParameters and runParameters["community"]["detectCommunity"]):
-            print(f"Finding communities in the {networkName} network...")
-            gCommunities = czcom.getNetworksWithCommunities(gThresholded.copy()) #**runParameters["communities"][networkName]
-            if(runParameters["community"]["computeCommunityLabels"]):
-                print(f"Computing community labels for the {networkName} network...")
-                gCommunities = czcom.labelCommunities(df,gCommunities,tweetIDTextCache)
-            xn.save(gCommunities, networksPath/f"{dataName}_{suffix}_{networkName}_community.xnet")
-    
-    print(f"Merging networks...")
-    # mergingMethod = runParameters["merging"]["method"]
-    # del runParameters["merging"]["method"]
-    mergedNetwork = czind.mergeNetworks(generatedNetworks,
-                                        **runParameters["merging"])
-    
-
-    thresholdAttribute = runParameters["output"]["thresholdAttribute"]
-    for threshold in runParameters["output"]["thresholds"]:
-        thresholdOptions = {}
-        thresholdOptions[thresholdAttribute] = threshold
-
-        mergedNetwork = cznet.thresholdNetwork(mergedNetwork,thresholdOptions)
-        
-        if("community" in runParameters and runParameters["community"]["detectCommunity"]):
-            print(f"Finding communities in the merged network...")
-            mergedNetwork = czcom.getNetworksWithCommunities(mergedNetwork.copy()) #**runParameters["communities"][networkName]
-            if(runParameters["community"]["computeCommunityLabels"]):
-                print(f"Computing community labels for the merged network...")
-                mergedNetwork = czcom.labelCommunities(df,mergedNetwork,tweetIDTextCache)
-        
-        if("extraThresholds" in runParameters["output"] and runParameters["output"]["extraThresholds"]):
-            mergedNetwork = cznet.thresholdNetwork(mergedNetwork,runParameters["output"]["extraThresholds"])
-        
-        xn.save(mergedNetwork, networksPath/f"{dataName}_{suffix}_merged_{threshold}.xnet")
-
-        
-        print(f"Saving data...")
-        allUsers = set(df["user_id"].values)
-        incasOutput = czind.generateEdgesINCASOutput(mergedNetwork, allUsers,
-                                                    rankingAttribute = thresholdAttribute)
-        
-        # suspiciousEdgesData = czind.mergedSuspiciousEdges(mergedNetwork)
-        # suspiciousClustersData = czind.mergedSuspiciousClusters(mergedNetwork)
-        # suspiciousEdgesData.to_csv(tablesPath/f"{dataName}_{suffix}_merged_edges.csv",index=False)
-        # suspiciousClustersData.to_csv(tablesPath/f"{dataName}_{suffix}_merged_clusters.csv")
-        # save incasOutput to a json file
-        with open(tablesPath/f"{dataName}_{suffix}_segments_{threshold}.json", "w") as f:
-            json.dump(incasOutput, f)
-        
-    config["run"]= {
-        "dataName":dataName,
-        "suffix":suffix,
-        "indicators":indicators,
-        "timestamp":czind.timestamp(),
-        "currentPath":str(Path.cwd().resolve().absolute())
-    }
-
-    cz.save_config(configsPath/f"{dataName}_{suffix}.toml",config)
-
+if __name__ == "__main__":
+    main()

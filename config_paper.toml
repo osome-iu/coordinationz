@@ -1,0 +1,29 @@
+[paths]
+IO_DATASETS = "Data/IO"
+PREPROCESSED_DATASETS = "Data/Preprocessed"
+NETWORKS = "Outputs/Networks"
+TABLES = "Outputs/Tables"
+CONFIGS = "Outputs/Configs"
+
+[indicator]
+minUserActivities = 10
+minUserDegree = 10
+minUserStrength = 1
+minItemDegree = 10
+minItemStrength = 1
+
+[nullmodel]
+backend = "c_streaming"
+scoreType = ["pvalue"]
+realizations = 100000
+repetitionCount = 2
+IDFWeightsRealizations = 100
+idf = "smoothlog"
+workers = 64
+seed = 9999
+minSimilarity = 0.0
+pvalueScreenThreshold = 1.0
+
+[network]
+similarityThreshold = 0.0
+pvalueThreshold = 1.0

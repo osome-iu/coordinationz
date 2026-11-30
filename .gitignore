@@ -170,3 +170,10 @@ data/
 
 # Will ignore config.toml (Use template)
 config.toml
+/logs
+# Local data and generated replication outputs
+/Data/
+/Outputs/
+/reproduction/results/
+/reproduction/rendered/
+/config.local.toml

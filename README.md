@@ -1,122 +1,51 @@
-# coordinationz
-Collection of scripts and package to analyze coordination in social media data.
+# CoordinationZ
 
-To install the package, download the git repository and run the following command in the root directory:
-```bash
-pip install .
-```
+CoordinationZ estimates whether two accounts' shared activity is unusual given how active the accounts are and how often each item is shared. The package contains the activity-conditioned null model. The repository also provides the scripts for reproducing the figures in *A null model to detect coordinated online behavior integrating evidence from multiple indicators*. [Preprint](https://doi.org/10.48550/arXiv.2610.17533)
 
-To install the package in development mode, run the following commands in the root directory:
-```bash
-pip install meson-python ninja numpy
-pip install --no-build-isolation -e .
-```
-
-For debug mode, use the following command for local installation:
-```bash
-pip install --no-build-isolation -U -e . -Csetup-args=-Dbuildtype=debug
-```
-To debug the C code, use gdb:
-```bash
-gdb -ex=run -args python <python file>
-```
-
-## Run for INCAS datasets (e.g., phase2a or phase2b)
-First install the package as described above.
-The next step is setting up the config.toml file. You can use config_template.toml as a template.
+## Install
 
 ```bash
-cp config_template.toml config.toml
+python -m pip install coordinationz
 ```
 
-Setup the paths for the INCAS datasets and networks
-```toml
-# Location of jsonl files
-INCAS_DATASETS = "/mnt/osome/INCAS/datasets" 
+Wheels are built for CPython 3.10–3.12 on Linux x86-64, macOS (Apple Silicon and Intel), and Windows x86-64. The wheels include the OpenMP runtime and honor the sampler's `workers` argument. Building from source requires a C compiler with OpenMP support. With Apple Clang, install `libomp` and run `python -m pip install . -Csetup-args=-Dopenmp_prefix="$(brew --prefix libomp)"`. Use version 0.3.1 or newer.
 
-# Location where the preprocessed datasets will be stored
-PREPROCESSED_DATASETS = "Data/Preprocessed"
+## Run a small example
 
-#Logation of the outputs 
-NETWORKS = "Outputs/Networks"
-FIGURES = "Outputs/Figures"
-TABLES = "Outputs/Tables"
-CONFIGS = "Outputs/Configs"
-```
+Each tuple represents one occurrence. Keep repeated account–item tuples to preserve counts.
 
-The `INCAS_DATASETS` folder should contain the uncompressed jsonl files.
-
-First, the files should be preprocessed. This can be done by running the following python script:
-```bash
-python pipeline/preprocess/preprocessINCAS.py <dataname>
-``` 
-where `dataname` is the name of the dataset, which correspondts to the `<INCAS_DATASETS>/<dataname>.jsonl` file. Together with the preprocessed data, the script will generate a .txt file with some information about the dataset.
-
-The parameters of the indicators can be set in the config.toml file.
-
-Currently, only co-hashtag, co-URL and co-retweets are supported.
-
-To run the indicators, you can use the `pipeline/indicators.py` script by running the following command:
-```bash
-python pipeline/indicators.py <dataname>
-```
-where `dataname` is the name of the dataset and `indicator` is the indicator to be run.
-
-You an add a suffix to the output files by adding the `--suffix` parameter:
-```bash
-python pipeline/indicators.py <dataname> --suffix <suffix>
-```
-if no suffix is provided, the a timestamp will be used as suffix.
-
-Such a process will generate files in the output directories defined by `NETWORKS`, `TABLES`, and `CONFIGS`.
-
-In particular, the `TABLES` folder will contain the suspicious pairs of users and clusters in CSV format.
-
-The `NETWORKS` folder will contain the networks in xnet format. xnet format can be read by using the xnetwork package:
-```bash
-pip install xnetwork
-```
-and using the following code:
 ```python
-import xnetwork as xn
-g = xn.load("network.xnet")
+from coordinationz.nullmodel import bipartiteNullModelSimilarity
+
+occurrences = [
+    ("a", "post-1"), ("a", "post-2"), ("a", "post-2"),
+    ("b", "post-1"), ("b", "post-2"), ("c", "post-3"),
+]
+result = bipartiteNullModelSimilarity(
+    occurrences,
+    backend="c_streaming",
+    idf="smoothlog",
+    realizations=10_000,
+    workers=2,
+    seed=9999,
+    showProgress=False,
+)
+print("Sampler workers:", result["workers_used"])
+for (i, j), similarity, p in zip(
+    result["indexedEdges"], result["similarities"], result["pvalues"]
+):
+    print(result["labels"][i], result["labels"][j], similarity, p)
 ```
 
-The result is an igraph network. You can convert it to the networkx format by using the following code:
-```python
-network = g.to_networkx()
-```
+The output contains pairs with positive observed similarity. A missing indicator contributes a value of one in the ranking pipeline. Combined pair and account scores are ranking statistics. See the replication guide for the filters and scoring rules.
 
-The config file used to generate the data will be copied to the "CONFIG" directory. A new section will be added to the config with extra parameters about the run.
+## Reproduce the figures
 
-## Text similarity indicators
-The text similarity indicators can be run by including `usctextsimilarity`, `textsimilarity` or `coword` to the indicator list. For instance `pipeline/indicators.py <data_name> -i cohashtag coretweet courl textsimilarity. `usctextsimilarity` and textsimilarity requires the instalation of packages faiss and sentence-transformers. GPU is recommended for performance.
+From a Git checkout, install the plotting dependencies and run the figure scripts:
 
-## Run for IO datasets
-Repeat the same steps as for INCAS datasets, but set the `IO_DATASETS` variable in the config.toml file to the location of the IO datasets. Also, for preprocessing, use the `pipeline/preprocess/preprocessIO.py` script.
-
-## Submitted methodologies
-To generate the results submmited for the evaluation datasets, use the following procedures:
-
-First preprocess the dataset according to the preprocess instructions above.
-
-### For the UNION approach:
- - Copy the `config_template_union.toml` to `config_union.toml` and set the PATHS accordingly.
- - Run the following command:
 ```bash
-python pipeline/indicators.py <dataname> -c config_union.toml -i cohashtag coretweet courl coword -s union
+python -m pip install '.[figures]'
+python reproduction/figures/make_all.py
 ```
-where `<dataname>` is the filename of the dataset (for the evaluation dataset it should be `TA2_full_eval_NO_GT_nat_2024-06-03` or `TA2_full_eval_NO_GT_nat+synth_2024-06-03`).
- - The results will be stored in the `Outputs/Tables` (or the folder defined in the config file).
 
-### For the SOFTUNION approach:
- - Copy the `config_template_softunion.toml` to `config_softunion.toml` and set the PATHS accordingly.
- - Run the following command:
-```bash
-python pipeline/indicators.py <dataname> -c config_softunion.toml -i cohashtag coretweet courl coword -s softunion
-```
-where `<dataname>` is the filename of the dataset (for the evaluation dataset it should be `TA2_full_eval_NO_GT_nat_2024-06-03` or `TA2_full_eval_NO_GT_nat+synth_2024-06-03`).
- - The results will be stored in the `Outputs/Tables` (or the folder defined in the config file).
-
-
-
+This writes vector PDFs and SVGs to `reproduction/rendered/` using the bundled aggregate figure inputs. Use the replication guide to go from the Seçkin–Pote Zenodo campaign exports to the normalized inputs, rankings, and figures. [Replication guide](docs/replication.md) The historical INCAS and community workflows are available in the [0.2.2 source](https://github.com/osome-iu/coordinationz/tree/v0.2.2). See [release instructions](docs/releasing.md) for PyPI publishing.
