@@ -16,7 +16,7 @@ Install `.[figures]` and run `python reproduction/figures/make_all.py` from the 
 | 8. Threshold sensitivity | `fig_auc_thresholds.py` | Per-dataset ROC AUC at three cutoffs |
 | Supplementary ROC AUC and AP heatmaps | `fig_supp.py` | Per-dataset ROC AUC and AP |
 
-The scripts live in `reproduction/figures/`. The inputs in `reproduction/inputs/` are small aggregate summaries, with no account identifiers. They reproduce the values and plot structure of the supplied eight-figure revision. The snapshots derive from the saved June 2026 100,000-realization runs and the October evaluation. The public benchmark is [Labeled Datasets for Research on Information Operations](https://doi.org/10.5281/zenodo.14141549).
+The scripts live in `reproduction/figures/`. The inputs in `reproduction/inputs/` are small aggregate summaries, with no account identifiers. They reproduce the values and plot structure of the supplied eight-figure revision. The snapshots derive from the saved June 2026 100,000-realization runs and the October evaluation. Request the original data through [Labeled Datasets for Research on Information Operations](https://doi.org/10.5281/zenodo.14141549).
 
 ## From benchmark inputs to rankings
 
@@ -27,6 +27,8 @@ The scripts live in `reproduction/figures/`. The inputs in `reproduction/inputs/
    python pipeline/preprocess/preprocessIO.py DATASET -c config.local.toml
    python pipeline/indicators.py DATASET -c config.local.toml -s paper_nocoword
    ```
+
+   For an anonymized campaign CSV from the benchmark deposit, use `python pipeline/preprocess/preprocessIO.py DATASET --input CAMPAIGN.csv.gz -c config.local.toml`. For Parquet, install `pyarrow` and pass the corresponding file. This adapter uses the fields available in the deposit. In particular, the published schema does not identify quotes separately.
 
    The activity threshold is ten per account. Co-retweet counts retweets, co-URL counts posts with URLs, and co-hashtag counts posts with at least two hashtags. Co-hashtag and co-URL remove retweets before constructing edges. The bipartite filters retain items with at least ten distinct accounts, then accounts with at least ten remaining distinct items, in one pass.
 3. Aggregate the saved networks. Use the configured network and table paths if they differ from the defaults:

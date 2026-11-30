@@ -163,8 +163,55 @@ def preprocessIOData(dataName,dataPath, preprocessedFilePath, flavors=("io", "co
         # drop all columns starting with data_
         df = df.filter(regex='^(?!data_)')
 
-    print(f"Saving to CSV...")
+    print("Saving to CSV...")
+    for column in ("hashtags", "urls", "mentioned_users"):
+        df[column] = df[column].map(lambda values: repr(list(values)))
     df.to_csv(preprocessedFilePath, index=False,
                 escapechar='\\',
                 encoding='utf-8',
                 quoting=csv.QUOTE_NONNUMERIC)
+
+
+def _benchmark_list(value):
+    if isinstance(value, str):
+        return ast.literal_eval(value) if value.startswith("[") else [value]
+    return [] if value is None or value is pd.NA or isinstance(value, float) else list(value)
+
+
+def preprocessBenchmarkData(input_path, destination):
+    """Normalize a campaign export from the anonymized benchmark deposit."""
+    input_path = Path(input_path)
+    if input_path.suffix == ".parquet":
+        posts = pd.read_parquet(input_path)
+    else:
+        posts = pd.read_csv(input_path, dtype="string")
+    required = {"postid", "accountid", "post_text", "is_repost", "is_control",
+                "in_reply_to_postid", "reposted_postid", "hashtags", "urls", "account_mentions"}
+    missing = required.difference(posts.columns)
+    if missing:
+        raise ValueError(f"Missing benchmark columns: {', '.join(sorted(missing))}")
+
+    output = posts[["postid", "accountid", "post_text", "hashtags", "urls", "account_mentions"]].rename(
+        columns={"postid": "tweet_id", "accountid": "user_id",
+                 "post_text": "text", "account_mentions": "mentioned_users"}
+    )
+    for column in ("hashtags", "urls", "mentioned_users"):
+        output[column] = output[column].map(lambda value: repr(_benchmark_list(value)))
+
+    flags = {}
+    for column in ("is_repost", "is_control"):
+        values = posts[column].astype("string").str.lower().map(
+            {"true": True, "false": False, "1": True, "0": False}
+        )
+        if values.isna().any():
+            raise ValueError(f"Expected boolean values in {column}")
+        flags[column] = values.astype(bool)
+
+    replies = posts["in_reply_to_postid"].astype("string")
+    reposts = posts["reposted_postid"].astype("string")
+    output["tweet_type"] = "tweet"
+    output.loc[flags["is_repost"], "tweet_type"] = "retweet"
+    output.loc[replies.notna(), "tweet_type"] = "reply"
+    output["linked_tweet"] = replies.combine_first(reposts)
+    output["category"] = flags["is_control"].map({True: "control", False: "io"})
+    output.to_csv(destination, index=False, escapechar="\\", quoting=csv.QUOTE_NONNUMERIC)

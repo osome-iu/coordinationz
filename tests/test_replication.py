@@ -80,3 +80,26 @@ def test_indicator_and_aggregation_commands(tmp_path):
     nodes = pd.read_csv(tmp_path / "Outputs/Tables/example_nocoword_pvalue_ePRODUCT_nPRODUCT_nodes.csv",
                         dtype={"user_id": str})
     assert set(nodes.user_id) == {"01", "02"}
+
+
+def test_anonymized_benchmark_preprocessing(tmp_path):
+    from coordinationz.preprocess_utilities import loadPreprocessedData, preprocessBenchmarkData
+
+    posts = pd.DataFrame({
+        "postid": ["01", "02", "03"], "accountid": ["001", "002", "003"],
+        "post_text": ["test", "repost", "reply"], "is_repost": [False, True, False],
+        "is_control": [True, False, False], "in_reply_to_postid": [None, None, "01"],
+        "reposted_postid": [None, "01", None], "hashtags": ["['one', 'two']", "[]", "[]"],
+        "urls": ["['hash']", "[]", None], "account_mentions": ["[]", None, "001"],
+    })
+    source = tmp_path / "anonymized.csv.gz"
+    posts.to_csv(source, index=False)
+    preprocessBenchmarkData(source, tmp_path / "sample.csv")
+    normalized = loadPreprocessedData(
+        "sample", config={"paths": {"PREPROCESSED_DATASETS": tmp_path}}
+    )
+    assert normalized.user_id.tolist() == ["001", "002", "003"]
+    assert normalized.tweet_type.tolist() == ["tweet", "retweet", "reply"]
+    assert normalized.linked_tweet.iloc[1:].tolist() == ["01", "01"]
+    assert normalized.category.tolist() == ["control", "io", "io"]
+    assert normalized.hashtags.tolist() == [["one", "two"], [], []]

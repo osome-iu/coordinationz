@@ -8,7 +8,7 @@ CoordinationZ estimates whether two accounts' shared activity is unusual given h
 python -m pip install coordinationz
 ```
 
-Wheels are built for CPython 3.10–3.12 on Linux x86-64, macOS (Apple Silicon and Intel), and Windows x86-64. Building from source requires a C compiler and OpenMP on Linux and Windows. The macOS build runs the streaming sampler serially. Use version 0.3.0 for the code described here.
+Wheels are built for CPython 3.10–3.12 on Linux x86-64, macOS (Apple Silicon and Intel), and Windows x86-64. Building from source requires a C compiler and, on Linux, OpenMP. The macOS and Windows wheels run the streaming sampler serially. Use version 0.3.0 for the code described here.
 
 ## Run a small example
 

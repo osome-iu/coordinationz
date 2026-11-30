@@ -4,18 +4,22 @@ import argparse
 from pathlib import Path
 
 from coordinationz import load_config
-from coordinationz.preprocess_utilities import preprocessIOData
+from coordinationz.preprocess_utilities import preprocessBenchmarkData, preprocessIOData
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset")
     parser.add_argument("-c", "--config", default="config_paper.toml")
+    parser.add_argument("--input", type=Path, help="Anonymized benchmark CSV or Parquet file")
     args = parser.parse_args()
     paths = load_config(args.config)["paths"]
     destination = Path(paths["PREPROCESSED_DATASETS"]) / f"{args.dataset}.csv"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    preprocessIOData(args.dataset, Path(paths["IO_DATASETS"]), destination)
+    if args.input:
+        preprocessBenchmarkData(args.input, destination)
+    else:
+        preprocessIOData(args.dataset, Path(paths["IO_DATASETS"]), destination)
 
 
 if __name__ == "__main__":

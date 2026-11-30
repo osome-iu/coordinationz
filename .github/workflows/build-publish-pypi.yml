@@ -3,7 +3,7 @@ name: Test and publish CoordinationZ
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'codex/paper-replication']
     tags: ['v*']
   workflow_dispatch:
 
